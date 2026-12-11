@@ -9,8 +9,8 @@
   "dependencies": {
     "@pi-slack-signal/core": "*",
     "@pi-slack-signal/protocol": "*",
-    "@slack/socket-mode": "^2.0.0",
-    "@slack/web-api": "^7.0.0",
+    "@slack/socket-mode": "^3.2.0",
+    "@slack/web-api": "^8.8.0",
     "ioredis": "^5.4.0"
   }
 }

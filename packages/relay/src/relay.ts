@@ -1,5 +1,5 @@
 import type { ServerWebSocket } from "bun"
-import type { LogLine } from "@pi-slack-signal/core"
+import type { Logger } from "@pi-slack-signal/core"
 import {
   CLOSE_PROTOCOL,
   CLOSE_UNAUTHORIZED,
@@ -23,10 +23,6 @@ export const SERVER_VERSION = "0.1.0"
 export const HEARTBEAT_MS = 15_000
 export const HEARTBEAT_GRACE_MS = 45_000
 
-export interface RelayLogger {
-  write(line: LogLine): void
-}
-
 export interface RelayOptions {
   port?: number
   hostname?: string
@@ -35,7 +31,7 @@ export interface RelayOptions {
   allowedUserId: string
   store: Store
   slack: SlackSurface
-  logger?: RelayLogger
+  logger?: Logger
   onFrame?: (direction: "in" | "out", frame: PluginFrame | RelayFrame) => void
   now?: () => number
 }
@@ -62,8 +58,10 @@ export function createRelay(options: RelayOptions): Relay {
   const store = options.store
   const slack = options.slack
 
-  const log = (event: string, fields: Record<string, unknown> = {}, level: LogLine["level"] = "info"): void => {
-    options.logger?.write({ ...fields, ts: new Date(now()).toISOString(), level, event })
+  const log = (event: string, fields: Record<string, unknown> = {}, level: "info" | "warn" | "error" = "info"): void => {
+    if (!options.logger) return
+    const method = level === "error" ? options.logger.error : level === "warn" ? options.logger.warn : options.logger.info
+    method.call(options.logger, event, fields)
   }
 
   const send = (socket: ServerWebSocket<SocketData>, frame: RelayFrame): void => {
