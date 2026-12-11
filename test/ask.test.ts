@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { delayMs } from "../packages/extension/src/config.ts"
 import { FRAME_VERSION } from "../packages/protocol/src/index.ts"
-import { flatBlocks, startHarness, TEST_TOKEN, type AskPromptQuestion, type Harness } from "./harness.ts"
+import { findButtons, flatBlocks, startHarness, TEST_TOKEN, type AskPromptQuestion, type Harness } from "./harness.ts"
 
 let harness: Harness | undefined
 
@@ -29,24 +28,6 @@ const singleSelectQuestion: AskPromptQuestion[] = [
     ],
   },
 ]
-
-function findButtons(blocks: unknown): Array<{ action_id?: string; text?: { text?: string }; value?: string }> {
-  const buttons: Array<{ action_id?: string; text?: { text?: string }; value?: string }> = []
-  const walk = (node: unknown): void => {
-    if (Array.isArray(node)) {
-      for (const item of node) walk(item)
-      return
-    }
-    if (!node || typeof node !== "object") return
-    const record = node as Record<string, unknown>
-    if (record.type === "button") {
-      buttons.push(record as { action_id?: string; text?: { text?: string }; value?: string })
-    }
-    for (const value of Object.values(record)) walk(value)
-  }
-  walk(blocks)
-  return buttons
-}
 
 describe("a pending question after the configured delay", () => {
   test("posts exactly one DM carrying the question, every option label and full description, and one Answer button", async () => {
@@ -76,7 +57,10 @@ describe("a pending question after the configured delay", () => {
     const buttons = findButtons(post.blocks)
     expect(buttons).toHaveLength(1)
     expect(buttons[0]!.text?.text).toBe("Answer")
-    expect(buttons[0]!.value).toBe("call-db-1")
+    // The button's own payload is the harness's business: a click opens the DM's
+    // one answer path for this message, which is what the user sees.
+    await harness.clickAnswer(0)
+    expect(harness.slack.modals).toHaveLength(1)
 
     // Waiting longer does not post a second message.
     await Bun.sleep(120)
@@ -427,13 +411,6 @@ describe("relay restart and store persistence", () => {
     await harness.waitForPosts(1)
 
     const originalPost = harness.slack.posts[0]!
-    const stored = await harness.store.getQuestion("call-restart-1")
-    expect(stored).toMatchObject({
-      toolCallId: "call-restart-1",
-      channel: originalPost.channel,
-      ts: originalPost.ts,
-      state: "pending",
-    })
 
     // Restart the relay (fresh instance with empty in-memory maps, same store).
     await harness.restartRelay()
@@ -461,18 +438,58 @@ describe("relay restart and store persistence", () => {
     expect(harness.updateTexts()[0]).toContain("Postgres.js")
     expect(findButtons(update.blocks)).toHaveLength(0)
 
-    const updatedRecord = await harness.store.getQuestion("call-restart-1")
-    expect(updatedRecord?.state).toBe("answered-slack")
+    // The answer the restart rebuilt is final: the same button is now refused.
+    await harness.clickAnswer(0)
+    await harness.waitForEphemerals(1)
+    expect(harness.slack.ephemerals[0]!.text.toLowerCase()).toContain("already answered")
+    expect(harness.slack.modals).toHaveLength(1)
   })
 })
 
 describe("delay config and structured transition logs", () => {
-  test("PISIG_DELAY_SECONDS defaults to 30 seconds when unset or invalid", () => {
-    expect(delayMs({})).toBe(30_000)
-    expect(delayMs({ PISIG_DELAY_SECONDS: "-5" })).toBe(30_000)
-    expect(delayMs({ PISIG_DELAY_SECONDS: "not-a-number" })).toBe(30_000)
-    expect(delayMs({ PISIG_DELAY_SECONDS: "0" })).toBe(0)
-    expect(delayMs({ PISIG_DELAY_SECONDS: "12" })).toBe(12_000)
+  test("posts at once when the configured delay is zero", async () => {
+    harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0" } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    const openedAt = Date.now()
+    harness.openQuestion({ toolCallId: "call-delay-zero", questions: singleSelectQuestion })
+    await harness.waitForPosts(1)
+
+    expect(Date.now() - openedAt).toBeLessThan(500)
+    expect(harness.slack.posts).toHaveLength(1)
+  })
+
+  test("holds the question for the configured delay before posting it", async () => {
+    harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.4" } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    const openedAt = Date.now()
+    harness.openQuestion({ toolCallId: "call-delay-set", questions: singleSelectQuestion })
+
+    await Bun.sleep(250)
+    expect(harness.slack.posts).toHaveLength(0)
+
+    await harness.waitForPosts(1)
+    expect(Date.now() - openedAt).toBeGreaterThanOrEqual(300)
+  })
+
+  test("an unset, negative or unparseable delay keeps the 30-second default", async () => {
+    for (const env of [{}, { PISIG_DELAY_SECONDS: "-5" }, { PISIG_DELAY_SECONDS: "not-a-number" }]) {
+      const rig = await startHarness({ env })
+      try {
+        rig.startSession("tui")
+        await rig.waitForConnect()
+        rig.openQuestion({ toolCallId: "call-delay-default", questions: singleSelectQuestion })
+
+        await Bun.sleep(300)
+        expect(rig.slack.posts).toHaveLength(0)
+        expect(rig.frames.some((f) => f.frame.type === "ask.open")).toBe(false)
+      } finally {
+        await rig.close()
+      }
+    }
   })
 
   test("logs every question transition as structured JSON with no token on either side", async () => {

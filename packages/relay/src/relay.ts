@@ -362,7 +362,7 @@ export function createRelay(options: RelayOptions): Relay {
       instanceId: frame.instanceId,
       toolCallId: frame.toolCallId,
       channel: posted.channel,
-      ts: posted.ts,
+      messageTs: posted.ts,
     })
   }
 
@@ -420,7 +420,7 @@ export function createRelay(options: RelayOptions): Relay {
       instanceId: frame.instanceId,
       noticeId: frame.noticeId,
       channel: posted.channel,
-      ts: posted.ts,
+      messageTs: posted.ts,
       status: frame.status,
       truncated: frame.truncated,
     })
@@ -435,7 +435,7 @@ export function createRelay(options: RelayOptions): Relay {
     // Dedupe first, before any call: a redelivery must cost nothing, not even a log
     // line per stage. The store holds the claim, so a restart does not re-handle it.
     if (event.eventId && !(await store.claimEvent(event.eventId, now()))) {
-      log("slack.dedupe", { eventId: event.eventId, ts: event.ts })
+      log("slack.dedupe", { eventId: event.eventId, messageTs: event.ts })
       return "duplicate"
     }
     await dispatchMessageEvent(event)
@@ -444,29 +444,29 @@ export function createRelay(options: RelayOptions): Relay {
 
   async function dispatchMessageEvent(event: SlackMessageEvent): Promise<void> {
     if (event.userId !== options.allowedUserId) {
-      log("reply.ignored", { user: event.userId, ts: event.ts, reason: "not_allowed" }, "warn")
+      log("reply.ignored", { user: event.userId, messageTs: event.ts, reason: "not_allowed" }, "warn")
       return
     }
     if (!event.threadTs || event.threadTs === event.ts) {
       // A loose DM is not a reply: there is nothing for it to continue.
-      log("reply.ignored", { ts: event.ts, reason: "not_a_thread_reply" })
+      log("reply.ignored", { messageTs: event.ts, reason: "not_a_thread_reply" })
       return
     }
 
     const text = event.text.trim()
     if (text.length === 0) {
-      log("reply.ignored", { ts: event.ts, reason: "empty" })
+      log("reply.ignored", { messageTs: event.ts, reason: "empty" })
       return
     }
 
     const owner = await store.getThreadOwner(event.channel, event.threadTs)
     if (!owner) {
-      log("reply.ignored", { ts: event.ts, reason: "unknown_thread" }, "warn")
+      log("reply.ignored", { messageTs: event.ts, reason: "unknown_thread" }, "warn")
       return
     }
 
     if (owner.kind === "question") {
-      log("reply.refused", { toolCallId: owner.toolCallId, ts: event.ts, reason: "question_message" })
+      log("reply.refused", { toolCallId: owner.toolCallId, messageTs: event.ts, reason: "question_message" })
       await postEphemeral({
         channel: event.channel,
         user: event.userId,
@@ -477,7 +477,7 @@ export function createRelay(options: RelayOptions): Relay {
 
     const notice = await store.getNotice(owner.noticeId)
     if (!notice) {
-      log("reply.refused", { noticeId: owner.noticeId, ts: event.ts, reason: "notice_missing" }, "warn")
+      log("reply.refused", { noticeId: owner.noticeId, messageTs: event.ts, reason: "notice_missing" }, "warn")
       await postEphemeral({ channel: event.channel, user: event.userId, text: REPLY_GONE_TEXT })
       return
     }
@@ -573,7 +573,7 @@ export function createRelay(options: RelayOptions): Relay {
       noticeId: notice.noticeId,
       replyId: frame.replyId,
       channel: notice.channel,
-      ts: notice.ts,
+      messageTs: notice.ts,
       replyTs: pending?.replyTs,
     })
   }
@@ -743,7 +743,7 @@ export function createRelay(options: RelayOptions): Relay {
         instanceId: record.instanceId,
         toolCallId: record.toolCallId,
         channel: record.channel,
-        ts: record.ts,
+        messageTs: record.ts,
         state: "answered-slack",
       })
       return
@@ -772,7 +772,7 @@ export function createRelay(options: RelayOptions): Relay {
           instanceId: record.instanceId,
           toolCallId: record.toolCallId,
           channel: record.channel,
-          ts: record.ts,
+          messageTs: record.ts,
           state: "already-answered",
         })
       }
@@ -838,7 +838,7 @@ export function createRelay(options: RelayOptions): Relay {
         instanceId: record.instanceId,
         toolCallId: record.toolCallId,
         channel: record.channel,
-        ts: record.ts,
+        messageTs: record.ts,
         state: "cancelled-terminal",
       })
       return
@@ -865,7 +865,7 @@ export function createRelay(options: RelayOptions): Relay {
         instanceId: record.instanceId,
         toolCallId: record.toolCallId,
         channel: record.channel,
-        ts: record.ts,
+        messageTs: record.ts,
         state: "answered-terminal",
         degraded: true,
       })
@@ -894,7 +894,7 @@ export function createRelay(options: RelayOptions): Relay {
       instanceId: record.instanceId,
       toolCallId: record.toolCallId,
       channel: record.channel,
-      ts: record.ts,
+      messageTs: record.ts,
       state: "answered-terminal",
     })
   }

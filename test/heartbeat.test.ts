@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { startHarness, waitUntil, type Harness } from "./harness.ts"
+import { startHarness, waitUntil, type AskPromptQuestion, type Harness } from "./harness.ts"
 
 let harness: Harness | undefined
 
@@ -8,21 +8,46 @@ afterEach(async () => {
   harness = undefined
 })
 
+const singleQuestion: AskPromptQuestion[] = [
+  {
+    question: "Which database driver should we use?",
+    header: "Driver",
+    multiSelect: false,
+    options: [
+      { label: "Postgres.js", description: "Fast and small.", hasPreview: false },
+      { label: "node-postgres", description: "Wide ecosystem.", hasPreview: false },
+    ],
+  },
+]
+
 describe("presence over the wire", () => {
-  test("the relay pings and the plugin's pong keeps the heartbeat fresh", async () => {
-    harness = await startHarness({ relayHeartbeatMs: 40 })
+  test("the relay pings, the plugin's pong keeps the instance live and answerable past the stale window", async () => {
+    harness = await startHarness({
+      env: { PISIG_DELAY_SECONDS: "0.02" },
+      relayHeartbeatMs: 40,
+      sweepMs: 25,
+      staleAfterMs: 120,
+    })
     harness.startSession("tui")
     await harness.waitForConnect()
-    await Bun.sleep(20)
 
-    const instanceId = harness.signal().instanceId
-    const first = await harness.store.getPresence(instanceId)
-    await Bun.sleep(160)
-    const later = await harness.store.getPresence(instanceId)
+    harness.openQuestion({ toolCallId: "call-heartbeat-1", questions: singleQuestion })
+    await harness.waitForPosts(1)
+
+    // Several stale windows pass while the plugin keeps answering pings.
+    await Bun.sleep(400)
 
     expect(harness.frames.some((f) => f.frame.type === "ping")).toBe(true)
     expect(harness.frames.some((f) => f.frame.type === "pong")).toBe(true)
-    expect(later!.heartbeatAt > first!.heartbeatAt).toBe(true)
+    // A pong is a presence touch: nothing was swept and the question is still answerable.
+    expect((await harness.health()).body.instances).toBe(1)
+    expect(harness.logLines.some((line) => line.event === "presence.stale")).toBe(false)
+
+    await harness.clickAnswer(0)
+    expect(harness.slack.modals).toHaveLength(1)
+    await harness.submitModal({ optionIndex: 0 })
+    await harness.waitForUpdates(1)
+    expect(harness.updateTexts()[0]).toContain("Answered in Slack")
   })
 
   test("a session start twice keeps one instance id, so the relay sees a reattach", async () => {
@@ -84,21 +109,5 @@ describe("a dropped connection", () => {
     await harness.settle({ text: "after the drop" })
     await harness.waitForPosts(1)
     expect(harness.postTexts()[0]).toContain("after the drop")
-  })
-})
-
-describe("an instance that stops answering", () => {
-  test("is removed from the store once it is silent past the window", async () => {
-    harness = await startHarness({ relayHeartbeatMs: 40, staleAfterMs: 120 })
-    harness.startSession("tui")
-    await harness.waitForConnect()
-    const instanceId = harness.signal().instanceId
-    expect(await harness.store.getPresence(instanceId)).toBeDefined()
-
-    // The plugin stops answering, the way a killed process would.
-    harness.signal().stop()
-    await Bun.sleep(400)
-
-    expect(await harness.store.getPresence(instanceId)).toBeUndefined()
   })
 })

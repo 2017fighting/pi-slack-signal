@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { startHarness, TEST_TOKEN, type AskPromptQuestion, type Harness } from "./harness.ts"
+import { createLogger, type LogLine } from "@pi-slack-signal/core"
+import { handleSocketModeEvent } from "../packages/relay/src/slack-live.ts"
+import { startHarness, TEST_TOKEN, TEST_USER, type AskPromptQuestion, type Harness } from "./harness.ts"
 import { FRAME_VERSION } from "../packages/protocol/src/index.ts"
 
 let harness: Harness | undefined
@@ -59,8 +61,6 @@ describe("a reply in the settled notice's thread", () => {
     expect(edited).toContain("now rebase it onto main")
     expect(edited).not.toContain("and push")
 
-    const stored = await harness.store.getNotice(replyFrame.noticeId as string)
-    expect(stored).toMatchObject({ state: "continued", reply: "now rebase it onto main" })
     expect(harness.logLines.map((line) => line.event)).toContain("reply.accepted")
   })
 
@@ -203,8 +203,16 @@ describe("the reply frames on the wire", () => {
     // The plugin was reached and refused, so the DM was not optimistically edited.
     expect(ack).toMatchObject({ v: FRAME_VERSION, ok: false, code: "expired" })
     expect(harness.slack.updates).toHaveLength(0)
-    const notice = await harness.store.getNotice(ack.noticeId as string)
-    expect(notice?.state).toBe("settled")
+
+    // The refusal did not spend the notice's one reply: once a run settles and
+    // the notice is answerable again, the same thread still accepts one.
+    await harness.settle({ text: "a later run" })
+    await harness.waitForPosts(2)
+    await harness.replyToMessage("after the later run")
+    await harness.waitForUpdates(1)
+    expect(harness.updateTexts()[0]).toContain("Continued")
+    expect(harness.userMessages).toHaveLength(1)
+    expect(harness.userMessages[0]!.content).toBe("after the later run")
   })
 })
 
@@ -249,5 +257,52 @@ describe("a reply that is not a thread reply", () => {
     expect(harness.userMessages).toHaveLength(0)
     expect(harness.slack.ephemerals).toHaveLength(0)
     expect(harness.slack.updates).toHaveLength(0)
+  })
+})
+
+describe("a DM arriving at the Slack boundary", () => {
+  test("one from someone who is not the allowlisted user ends as reply.ignored", async () => {
+    harness = await startHarness()
+    await settleOneRun(harness)
+
+    const slackLogs: LogLine[] = []
+    let acks = 0
+    await handleSocketModeEvent(
+      {
+        botToken: "xoxb-test",
+        appToken: "xapp-test",
+        logger: createLogger({ source: "relay", sink: { write: (line) => slackLogs.push(line) } }),
+        allowedUserId: TEST_USER,
+        onMessage: async (event) => {
+          await harness!.relay.handleMessageEvent(event)
+        },
+      },
+      {
+        type: "events_api",
+        body: {
+          event_id: "EvSTRANGER01",
+          event: {
+            type: "message",
+            channel: harness.slack.posts[0]!.channel,
+            ts: `${harness.slack.posts[0]!.ts}.000100`,
+            thread_ts: harness.slack.posts[0]!.ts,
+            user: "U9STRANGER",
+            text: "continue please",
+          },
+        },
+        ack: async () => {
+          acks += 1
+        },
+      },
+    )
+    await Bun.sleep(100)
+
+    expect(acks).toBe(1)
+    const ignored = harness.logLines.find((line) => line.event === "reply.ignored")
+    expect(ignored).toMatchObject({ user: "U9STRANGER", reason: "not_allowed" })
+    expect(slackLogs.map((line) => line.event)).not.toContain("slack.not_allowed")
+    expect(harness.slack.updates).toHaveLength(0)
+    expect(harness.slack.ephemerals).toHaveLength(0)
+    expect(harness.userMessages).toHaveLength(0)
   })
 })

@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test"
+import { afterAll, describe, expect, test } from "bun:test"
 import { spawn, type ChildProcess } from "node:child_process"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -18,7 +18,12 @@ import type { QuestionRecord, Store } from "../packages/relay/src/store.ts"
  * against a server that speaks the Valkey protocol — a real Valkey when
  * `VALKEY_URL` names one, otherwise a local `redis-server` on a free port.
  * With neither reachable the whole file skips: a missing server is not a
- * failure, and the ticket's output names which one ran.
+ * failure, and the run says which of the two happened.
+ *
+ * The decision is made here, at load time, and not in `beforeAll`: a skip is
+ * only a skip if `test.skipIf` sees it when the test is registered. A body
+ * that returns early while the name says "skipped" is a test bun counts as a
+ * pass, which is the one report a reader cannot trust.
  */
 interface Server {
   store: Store
@@ -64,7 +69,7 @@ async function reachable(url: string): Promise<boolean> {
   }
 }
 
-beforeAll(async () => {
+async function startServer(): Promise<void> {
   const configured = process.env.VALKEY_URL?.trim()
   if (configured && (await reachable(configured))) {
     const redis = valkeyClient({ url: configured, db: 15 })
@@ -103,39 +108,31 @@ beforeAll(async () => {
       started?.kill()
     },
   }
-}, 20_000)
+}
 
-afterAll(async () => {
-  await server?.close()
-  if (dir) rmSync(dir, { recursive: true, force: true })
-}, 20_000)
+// Awaited at the top level, before any test is registered, so `test.skipIf`
+// below knows the answer. `beforeAll` would decide too late to skip.
+await startServer()
 
-/** Skip cleanly when no server answers, and say in the test's name what did not run. */
-const it = (name: string) =>
-  test(name, async () => {
-    if (!server) return
-    await body()
-  })
+/** The reason this run has no server, when it has none. */
+const noServer = server ? undefined : " [skipped: no server]"
 
-let body: () => Promise<void> = async () => undefined
-
-/**
- * Skip cleanly, the way the ticket asks: a server that is not there is not a
- * failure. Bun has no runtime skip inside a test body, so the condition is read
- * once, at collection time, after `beforeAll` has decided.
- */
+/** A store test, or a skipped one that says why in its name. */
 const serverTest = (name: string, run: () => Promise<void>): void => {
-  test(`${name}${server ? "" : " [skipped: no server]"}`, async () => {
-    if (!server) return
+  test.skipIf(!server)(`${name}${noServer ?? ""}`, async () => {
     await run()
   })
 }
 
 describe("the store against a real server", () => {
-  test("reports the server this suite ran against, or that it did not run", () => {
-    const kind = server?.kind ?? "none"
-    expect(["valkey", "redis-server", "none"]).toContain(kind)
-    console.log(`store integration: ${kind === "none" ? "did not run (no Valkey or redis-server reachable)" : `ran against ${kind}`}`)
+  afterAll(async () => {
+    await server?.close()
+    if (dir) rmSync(dir, { recursive: true, force: true })
+  }, 20_000)
+
+  serverTest("reports the server this suite ran against", async () => {
+    expect(["valkey", "redis-server"]).toContain(server!.kind)
+    console.log(`store integration: ran against ${server!.kind}`)
   })
 
   serverTest("keeps a question under the spec's key and TTL, readable from a fresh client", async () => {
