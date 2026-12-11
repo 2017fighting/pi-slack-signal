@@ -1,5 +1,13 @@
 import { Redis } from "ioredis"
-import type { NoticeRecord, Presence, QuestionRecord, Store, ThreadOwner } from "./store.ts"
+import type {
+  NoticeRecord,
+  PendingReplyRecord,
+  Presence,
+  QuestionRecord,
+  Store,
+  SubmissionRecord,
+  ThreadOwner,
+} from "./store.ts"
 
 /** The spec's key prefix, in db 4: 1–3 belong to other apps in this cluster. */
 export const KEY_PREFIX = "pisig:"
@@ -15,6 +23,13 @@ export const NOTICE_TTL_SECONDS = 7 * 24 * 60 * 60
  * hour is ample and keeps the key space small.
  */
 export const DEDUPE_TTL_SECONDS = 60 * 60
+
+/**
+ * How long an answer in flight is remembered. A submission or a reply is owed
+ * an answer within the seconds the plugin takes to decide, so a quarter of an
+ * hour covers a restart and leaves nothing behind for a reply nobody sent.
+ */
+export const PENDING_TTL_SECONDS = 15 * 60
 
 /**
  * A client on the same server as the store, for the one test that reads keys
@@ -44,6 +59,44 @@ export function valkeyStore(options: { url: string; db?: number; keyPrefix?: str
   const noticeKey = (noticeId: string): string => `${prefix}notice:${noticeId}`
   const threadKey = (channel: string, ts: string): string => `${prefix}thread:${channel}:${ts}`
   const eventKey = (eventId: string): string => `${prefix}dedupe:${eventId}`
+  const submissionKey = (requestId: string): string => `${prefix}submission:${requestId}`
+  const pendingReplyKey = (replyId: string): string => `${prefix}reply:${replyId}`
+
+  /** Take-and-delete in one round trip, so two readers cannot both win a record. */
+  const takeJson = async <T>(key: string): Promise<T | undefined> => {
+    const raw = await redis.eval(
+      "local value = redis.call('GET', KEYS[1]) redis.call('DEL', KEYS[1]) return value",
+      1,
+      key,
+    )
+    if (typeof raw !== "string") return undefined
+    try {
+      return JSON.parse(raw) as T
+    } catch {
+      return undefined
+    }
+  }
+
+  /** Every readable record under one prefix, so a reconnect can find what it owes. */
+  const listJson = async <T>(pattern: string, belongs: (record: T) => boolean): Promise<T[]> => {
+    const found: T[] = []
+    let cursor = "0"
+    do {
+      const [next, keys] = await redis.scan(cursor, "MATCH", pattern, "COUNT", 100)
+      cursor = next
+      for (const key of keys) {
+        const raw = await redis.get(key)
+        if (!raw) continue
+        try {
+          const record = JSON.parse(raw) as T
+          if (belongs(record)) found.push(record)
+        } catch {
+          // A record this build cannot read is not one it can answer either.
+        }
+      }
+    } while (cursor !== "0")
+    return found
+  }
 
   return {
     async ping() {
@@ -133,6 +186,30 @@ export function valkeyStore(options: { url: string; db?: number; keyPrefix?: str
         }
       } while (cursor !== "0")
       return found
+    },
+    async putSubmission(submission) {
+      await redis.set(submissionKey(submission.requestId), JSON.stringify(submission), "EX", PENDING_TTL_SECONDS)
+    },
+    async takeSubmission(requestId) {
+      return takeJson<SubmissionRecord>(submissionKey(requestId))
+    },
+    async putPendingReply(reply) {
+      await redis.set(pendingReplyKey(reply.replyId), JSON.stringify(reply), "EX", PENDING_TTL_SECONDS)
+    },
+    async getPendingReply(replyId) {
+      const raw = await redis.get(pendingReplyKey(replyId))
+      if (!raw) return undefined
+      try {
+        return JSON.parse(raw) as PendingReplyRecord
+      } catch {
+        return undefined
+      }
+    },
+    async takePendingReply(replyId) {
+      return takeJson<PendingReplyRecord>(pendingReplyKey(replyId))
+    },
+    async listPendingReplies(instanceId) {
+      return listJson<PendingReplyRecord>(`${prefix}reply:*`, (record) => record.instanceId === instanceId)
     },
     async putNotice(notice) {
       await redis.set(noticeKey(notice.noticeId), JSON.stringify(notice), "EX", NOTICE_TTL_SECONDS)
