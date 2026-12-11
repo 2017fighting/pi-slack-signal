@@ -108,8 +108,10 @@ describe("how the final text is cut", () => {
     await harness.settle({ text: "the run finished and here is a long tail that must be cut" })
     await harness.waitForPosts(1)
 
-    const body = (harness.slack.posts[0]!.blocks as Array<{ text?: { text?: string } }>)[1]?.text?.text
-    expect(body).toBe("the run finished and")
+    // The visible body is one whole block of the message, cut at the word edge.
+    const text = harness.postTexts()[0]!
+    expect(text.split("\n")).toContain("the run finished and")
+    expect(text).not.toContain("here")
   })
 
   test("keeps a single unbroken token that is longer than the cap", async () => {

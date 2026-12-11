@@ -102,6 +102,8 @@ One JSON object per line, on stdout. Every transition is a line: `relay.listenin
 `reply.accepted`, `reply.refused`, `reply.ignored`, `auth.rejected`, `frame.rejected`,
 `disconnect`, and the lifecycle lines below. Both processes register the tokens as secrets
 with the logger, so a token is replaced with `[redacted]` wherever it would otherwise appear.
+A Slack message timestamp is always `messageTs`, never `ts`: the logger owns `ts` for the
+line's own time.
 
 | Line | When | Fields |
 | --- | --- | --- |
