@@ -1,0 +1,233 @@
+import { afterEach, describe, expect, test } from "bun:test"
+import { startHarness, TEST_TOKEN, type AskPromptQuestion, type Harness } from "./harness.ts"
+
+let harness: Harness | undefined
+
+afterEach(async () => {
+  await harness?.close()
+  harness = undefined
+})
+
+const question: AskPromptQuestion[] = [
+  {
+    question: "Which database driver should we use?",
+    header: "Driver",
+    multiSelect: false,
+    options: [{ label: "Postgres.js", description: "Fast and small.", hasPreview: false }],
+  },
+]
+
+/** A settled run whose notice is the DM's only message. */
+async function settleOneRun(h: Harness): Promise<void> {
+  h.startSession("tui")
+  await h.waitForConnect()
+  await h.settle({ text: "All tests pass. The branch is clean." })
+  await h.waitForPosts(1)
+}
+
+describe("a reply in the settled notice's thread", () => {
+  test("continues the same session: the reply becomes a user message and the message is edited to Continued", async () => {
+    harness = await startHarness()
+    await settleOneRun(harness)
+
+    const post = harness.slack.posts[0]!
+    await harness.replyToMessage("now rebase it onto main\nand push")
+
+    await harness.waitForUpdates(1)
+
+    // The reply reached the plugin as one versioned `reply` frame.
+    const replyFrame = harness.frames.find((f) => f.frame.type === "reply")?.frame as unknown as Record<
+      string,
+      unknown
+    >
+    expect(replyFrame).toMatchObject({ v: 1, type: "reply", instanceId: harness.signal().instanceId })
+    expect(replyFrame.text).toBe("now rebase it onto main\nand push")
+
+    // It became a user message, verbatim, and never a command.
+    expect(harness.userMessages).toHaveLength(1)
+    const injected = harness.userMessages[0]!
+    expect(injected.content).toBe("now rebase it onto main\nand push")
+    expect(injected.options?.expandPromptTemplates).toBe(false)
+
+    // The notice is edited in place to Continued, with the reply's first line.
+    const update = harness.slack.updates[0]!
+    expect(update.channel).toBe(post.channel)
+    expect(update.ts).toBe(post.ts)
+    const edited = harness.updateTexts()[0]!
+    expect(edited).toContain("Continued")
+    expect(edited).toContain("now rebase it onto main")
+    expect(edited).not.toContain("and push")
+
+    const stored = await harness.store.getNotice(replyFrame.noticeId as string)
+    expect(stored).toMatchObject({ state: "continued", reply: "now rebase it onto main" })
+    expect(harness.logLines.map((line) => line.event)).toContain("reply.accepted")
+  })
+
+  test("a second reply to the same notice is refused with an ephemeral note and injects nothing", async () => {
+    harness = await startHarness()
+    await settleOneRun(harness)
+
+    await harness.replyToMessage("first reply")
+    await harness.waitForUpdates(1)
+
+    await harness.replyToMessage("second reply")
+    await harness.waitForEphemerals(1)
+    await Bun.sleep(60)
+
+    expect(harness.userMessages).toHaveLength(1)
+    expect(harness.userMessages[0]!.content).toBe("first reply")
+    expect(harness.slack.updates).toHaveLength(1)
+    expect(harness.slack.ephemerals[0]!.text).toMatch(/already|continued|expired/i)
+    expect(harness.logLines.filter((line) => line.event === "reply.refused")).toHaveLength(1)
+  })
+
+  test("a reply while pi is running again is refused with an ephemeral note and injects nothing", async () => {
+    harness = await startHarness()
+    await settleOneRun(harness)
+
+    // A new run started — from the terminal — after the notice was posted.
+    harness.startRun()
+    await Bun.sleep(20)
+
+    await harness.replyToMessage("too late")
+    await harness.waitForEphemerals(1)
+    await Bun.sleep(60)
+
+    expect(harness.slack.ephemerals[0]!.text).toBe("pi is running — this notice has expired")
+    expect(harness.userMessages).toHaveLength(0)
+    expect(harness.slack.updates).toHaveLength(0)
+  })
+
+  test("a reply once the session has ended is refused with an ephemeral note", async () => {
+    harness = await startHarness()
+    await settleOneRun(harness)
+
+    harness.endSession()
+    await Bun.sleep(80)
+
+    await harness.replyToMessage("anyone there?")
+    await harness.waitForEphemerals(1)
+    await Bun.sleep(60)
+
+    expect(harness.slack.ephemerals[0]!.text).toContain("this notice has expired")
+    expect(harness.userMessages).toHaveLength(0)
+    expect(harness.slack.updates).toHaveLength(0)
+  })
+
+  test("a reply from a Slack user outside the allowlist is ignored silently", async () => {
+    harness = await startHarness()
+    await settleOneRun(harness)
+
+    await harness.replyToMessage("please do something", { userId: "U9INTRUDER" })
+    await Bun.sleep(120)
+
+    expect(harness.userMessages).toHaveLength(0)
+    expect(harness.slack.ephemerals).toHaveLength(0)
+    expect(harness.slack.updates).toHaveLength(0)
+    expect(harness.frames.some((f) => f.frame.type === "reply")).toBe(false)
+  })
+
+  test("a thread reply under a question message is refused; answers only travel through the modal", async () => {
+    harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    harness.openQuestion({ toolCallId: "call-reply-1", questions: question })
+    await harness.waitForPosts(1)
+
+    await harness.replyToMessage("Postgres.js", { postIndex: 0 })
+    await harness.waitForEphemerals(1)
+    await Bun.sleep(60)
+
+    const note = harness.slack.ephemerals[0]!
+    expect(note.text.toLowerCase()).toContain("answer")
+    expect(note.text.toLowerCase()).toContain("modal")
+    expect(harness.userMessages).toHaveLength(0)
+    expect(harness.emittedAnswers).toHaveLength(0)
+    expect(harness.slack.updates).toHaveLength(0)
+
+    // The question is still pending and answerable through the button.
+    const ack = await harness.clickAnswer(0)
+    expect(ack.acked).toBe(true)
+    expect(harness.slack.modals).toHaveLength(1)
+  })
+})
+
+describe("the reply frames on the wire", () => {
+  test("only reply and reply.ack carry a reply, both versioned at v1", async () => {
+    harness = await startHarness()
+    await settleOneRun(harness)
+    await harness.replyToMessage("go on")
+    await harness.waitForUpdates(1)
+
+    const replyFrames = harness.frames.filter((f) => f.frame.type === "reply" || f.frame.type === "reply.ack")
+    expect(replyFrames.map((f) => `${f.direction}:${f.frame.type}`).sort()).toEqual(["in:reply.ack", "out:reply"])
+
+    const ack = replyFrames.find((f) => f.frame.type === "reply.ack")!.frame as unknown as Record<string, unknown>
+    expect(ack).toMatchObject({ v: 1, ok: true, instanceId: harness.signal().instanceId })
+    expect(ack.noticeId).toBe((replyFrames.find((f) => f.frame.type === "reply")!.frame as unknown as Record<string, unknown>).noticeId)
+    expect(ack.replyId).toBe((replyFrames.find((f) => f.frame.type === "reply")!.frame as unknown as Record<string, unknown>).replyId)
+    for (const { frame } of harness.frames) expect(frame.v).toBe(1)
+  })
+
+  test("the message state follows the plugin's ack, never the click", async () => {
+    harness = await startHarness()
+    await settleOneRun(harness)
+
+    harness.startRun()
+    await Bun.sleep(20)
+    await harness.replyToMessage("late")
+    await harness.waitForEphemerals(1)
+
+    const ack = harness.frames.find((f) => f.frame.type === "reply.ack")?.frame as unknown as Record<string, unknown>
+    // The plugin was reached and refused, so the DM was not optimistically edited.
+    expect(ack).toMatchObject({ v: 1, ok: false, code: "busy" })
+    expect(harness.slack.updates).toHaveLength(0)
+    const notice = await harness.store.getNotice(ack.noticeId as string)
+    expect(notice?.state).toBe("settled")
+  })
+})
+
+describe("logging a reply", () => {
+  test("each transition writes one structured line and no line carries the token", async () => {
+    harness = await startHarness()
+    await settleOneRun(harness)
+
+    await harness.replyToMessage("continue please")
+    await harness.waitForUpdates(1)
+    await harness.replyToMessage("again")
+    await harness.waitForEphemerals(1)
+    await harness.replyToMessage("from a stranger", { userId: "U9INTRUDER" })
+    await Bun.sleep(80)
+
+    const events = harness.logLines.map((line) => line.event)
+    expect(events).toContain("reply.accepted")
+    expect(events.filter((event) => event === "reply.refused").length).toBeGreaterThanOrEqual(1)
+    expect(events).toContain("reply.ignored")
+
+    expect(JSON.stringify([...harness.logLines, ...harness.extensionLog()])).not.toContain(TEST_TOKEN)
+    for (const line of harness.logLines) {
+      expect(typeof line.ts).toBe("string")
+      expect(["debug", "info", "warn", "error"]).toContain(line.level)
+    }
+  })
+})
+
+describe("a reply that is not a thread reply", () => {
+  test("a plain DM message with no thread injects nothing", async () => {
+    harness = await startHarness()
+    await settleOneRun(harness)
+
+    await harness.relay.handleMessageEvent({
+      channel: "D1",
+      ts: "9.000100",
+      userId: "U0ALLOWLIST",
+      text: "a loose message",
+    })
+    await Bun.sleep(100)
+
+    expect(harness.userMessages).toHaveLength(0)
+    expect(harness.slack.ephemerals).toHaveLength(0)
+    expect(harness.slack.updates).toHaveLength(0)
+  })
+})
