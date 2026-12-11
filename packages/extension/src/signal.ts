@@ -15,6 +15,7 @@ import {
   type ReplyAckFrame,
   type ReplyFrame,
   type SettledFrame,
+  type SessionEndFrame,
   type SessionFrame,
 } from "@pi-slack-signal/protocol"
 import type { Logger } from "@pi-slack-signal/core"
@@ -121,7 +122,13 @@ export interface SignalController {
   readonly instanceId: string
   readonly sessionId: string
   readonly connected: boolean
-  stop(): void
+  /**
+   * End this session. `session.end` goes out while the socket is still open,
+   * so the relay can expire this instance's pending messages before the
+   * presence record disappears; then the socket closes and no reconnect is
+   * scheduled. `reason` is pi's own shutdown reason.
+   */
+  stop(reason?: string): void
 }
 
 /**
@@ -178,8 +185,22 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
     get connected() {
       return connected
     },
-    stop() {
+    stop(reason = "shutdown") {
+      if (closed) return
       closed = true
+      // Best effort and before `closed` blocks anything: the relay learns the
+      // session is over from this frame rather than from a socket close, which
+      // a crash would give it too, with no way to tell the two apart.
+      if (connected && instanceId) {
+        send({
+          v: FRAME_VERSION,
+          type: "session.end",
+          instanceId,
+          sessionId,
+          reason,
+          endedAt: now(),
+        } satisfies SessionEndFrame)
+      }
       clearPendingTimers()
       notices.clear()
       for (const unsub of unsubscribers) unsub()
@@ -187,6 +208,7 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
       socket?.close(1000, "session ended")
       socket = undefined
       connected = false
+      logger.info("session.end", { instanceId, sessionId, reason })
     },
   }
 
@@ -388,8 +410,9 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
     running = true
   })
 
-  pi.on("session_shutdown", () => {
-    controller.stop()
+  pi.on("session_shutdown", (event) => {
+    const shutdown = event as { reason?: string }
+    controller.stop(shutdown.reason ?? "shutdown")
   })
 
   pi.on("agent_settled", async (event, ctx) => {

@@ -94,6 +94,24 @@ export function valkeyStore(options: { url: string; db?: number; keyPrefix?: str
         return undefined
       }
     },
+    async listQuestions() {
+      const found: QuestionRecord[] = []
+      let cursor = "0"
+      do {
+        const [next, keys] = await redis.scan(cursor, "MATCH", `${prefix}question:*`, "COUNT", 100)
+        cursor = next
+        for (const key of keys) {
+          const raw = await redis.get(key)
+          if (!raw) continue
+          try {
+            found.push(JSON.parse(raw) as QuestionRecord)
+          } catch {
+            // A record this build cannot read cannot be answered either.
+          }
+        }
+      } while (cursor !== "0")
+      return found
+    },
     async putNotice(notice) {
       await redis.set(noticeKey(notice.noticeId), JSON.stringify(notice), "EX", NOTICE_TTL_SECONDS)
       await redis.set(

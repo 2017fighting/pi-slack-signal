@@ -48,6 +48,11 @@ export interface Store {
   /** Question-to-message mapping, keyed by `toolCallId`, surviving relay restarts. */
   putQuestion(question: QuestionRecord): Promise<void>
   getQuestion(toolCallId: string): Promise<QuestionRecord | undefined>
+  /**
+   * Every question record the store holds, so an ended instance's pending
+   * messages can be found without knowing their tool call ids.
+   */
+  listQuestions(): Promise<QuestionRecord[]>
   /** Notice-to-message mapping, keyed by `noticeId`, so a reply can find its thread. */
   putNotice(notice: NoticeRecord): Promise<void>
   getNotice(noticeId: string): Promise<NoticeRecord | undefined>
@@ -123,6 +128,9 @@ export function memoryStore(): Store {
     async getQuestion(toolCallId) {
       const found = questions.get(toolCallId)
       return found ? structuredClone(found) : undefined
+    },
+    async listQuestions() {
+      return [...questions.values()].map((found) => structuredClone(found))
     },
     async putNotice(next) {
       notices.set(next.noticeId, structuredClone(next))

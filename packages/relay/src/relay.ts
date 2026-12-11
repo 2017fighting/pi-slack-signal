@@ -19,6 +19,7 @@ import {
   type ReplyFrame,
   type SettledFrame,
   type SessionFrame,
+  type SessionEndFrame,
   decodePluginFrame,
 } from "@pi-slack-signal/protocol"
 import type { SlackAck, SlackInteraction, SlackMessageEvent, SlackSurface } from "./slack.ts"
@@ -29,7 +30,13 @@ import {
   REPLY_EXPIRED_TEXT,
   REPLY_GONE_TEXT,
   REPLY_UNDER_QUESTION_TEXT,
+  SESSION_ENDED_TEXT,
+  INSTANCE_OFFLINE_TEXT,
+  ALREADY_SETTLED_TEXT,
+  QUESTION_GONE_TEXT,
   alreadyAnsweredBlocks,
+  sessionEndedBlocks,
+  sessionEndedText,
   alreadyAnsweredText,
   answeredQuestionBlocks,
   answeredQuestionText,
@@ -452,7 +459,7 @@ export function createRelay(options: RelayOptions): Relay {
             await slack.postEphemeral({
               channel: interaction.channelId,
               user: interaction.userId,
-              text: "This question is no longer available.",
+              text: QUESTION_GONE_TEXT,
             })
           }
           return
@@ -462,7 +469,7 @@ export function createRelay(options: RelayOptions): Relay {
           await slack.postEphemeral({
             channel: record.channel,
             user: interaction.userId,
-            text: "This question was already answered.",
+            text: record.state === "expired" ? SESSION_ENDED_TEXT : ALREADY_SETTLED_TEXT,
           })
           return
         }
@@ -472,7 +479,7 @@ export function createRelay(options: RelayOptions): Relay {
           await slack.postEphemeral({
             channel: record.channel,
             user: interaction.userId,
-            text: "This pi session is not currently connected.",
+            text: INSTANCE_OFFLINE_TEXT,
           })
           return
         }
@@ -509,7 +516,7 @@ export function createRelay(options: RelayOptions): Relay {
         await slack.postEphemeral({
           channel: record.channel,
           user: interaction.userId,
-          text: "This question was already answered.",
+          text: record.state === "expired" ? SESSION_ENDED_TEXT : ALREADY_SETTLED_TEXT,
         })
         return
       }
@@ -753,6 +760,57 @@ export function createRelay(options: RelayOptions): Relay {
     })
   }
 
+  /**
+   * The one way a pending message stops being answerable without an answer:
+   * the instance's session is over, either because it said so (`session.end`)
+   * or because it went silent past the heartbeat window. The message is edited
+   * where it stands and the record moves to `expired`, so every later click or
+   * submit is refused from the store rather than from a socket's existence.
+   */
+  async function expireInstanceQuestions(instanceId: string, reason: "session_end" | "stale"): Promise<void> {
+    for (const record of await store.listQuestions()) {
+      if (record.instanceId !== instanceId || record.state !== "pending") continue
+      await withQuestionLock(record.toolCallId, async () => {
+        // Re-read under the lock: an answer may have won while this swept.
+        const current = await store.getQuestion(record.toolCallId)
+        if (!current || current.state !== "pending") return
+        await store.putQuestion({ ...current, state: "expired", updatedAt: now() })
+        const shortSessionId = current.sessionId.slice(0, 8)
+        await slack.updateMessage({
+          channel: current.channel,
+          ts: current.ts,
+          text: sessionEndedText({
+            machine: current.machine,
+            shortSessionId,
+            questions: current.questions,
+          }),
+          blocks: sessionEndedBlocks({
+            machine: current.machine,
+            cwd: current.cwd,
+            shortSessionId,
+            questions: current.questions,
+          }),
+        })
+        log("ask.expire", {
+          instanceId: current.instanceId,
+          toolCallId: current.toolCallId,
+          channel: current.channel,
+          ts: current.ts,
+          state: "expired",
+          reason,
+        })
+      })
+    }
+  }
+
+  async function handleSessionEnd(frame: SessionEndFrame): Promise<void> {
+    log("session.end", { instanceId: frame.instanceId, sessionId: frame.sessionId, reason: frame.reason })
+    await expireInstanceQuestions(frame.instanceId, "session_end")
+    // The presence record is what makes an instance live, so the session that
+    // ended must not keep looking alive for the rest of the heartbeat window.
+    await store.removePresence(frame.instanceId)
+  }
+
   const server = Bun.serve<SocketData>({
     hostname: options.hostname ?? "127.0.0.1",
     port: options.port ?? 0,
@@ -816,6 +874,9 @@ export function createRelay(options: RelayOptions): Relay {
         return
       case "settled":
         await handleSettled(frame)
+        return
+      case "session.end":
+        await handleSessionEnd(frame)
         return
       case "reply.ack":
         await handleReplyAck(frame)
