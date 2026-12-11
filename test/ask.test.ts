@@ -241,3 +241,96 @@ describe("the Answer button and modal", () => {
     expect(harness.emittedAnswers).toHaveLength(0)
   })
 })
+
+describe("submitting an answer from the modal", () => {
+  test("a radio choice emits rpiv:ask-user:answer with optionIndexes and no text, and an ok verdict edits the DM", async () => {
+    harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    const handle = harness.openQuestion({ toolCallId: "call-radio-1", questions: singleSelectQuestion })
+    await harness.waitForPosts(1)
+    await harness.clickAnswer(0)
+
+    const ack = await harness.submitModal({ optionIndex: 1 })
+    expect(ack.acked).toBe(true)
+    expect(ack.response).toBeUndefined()
+
+    await harness.waitForUpdates(1)
+
+    // Verify exact upstream event payload emitted on pi.events.
+    expect(harness.emittedAnswers).toHaveLength(1)
+    const emitted = harness.emittedAnswers[0]!
+    expect(emitted.toolCallId).toBe("call-radio-1")
+    expect(typeof emitted.requestId).toBe("string")
+    expect(emitted.answers).toEqual([{ questionIndex: 0, optionIndexes: [1] }])
+    expect("text" in (emitted.answers as Array<Record<string, unknown>>)[0]!).toBe(false)
+    expect(handle.externalAnswer).toEqual(emitted)
+
+    // Verify the DM was edited in place to Answered in Slack with the chosen label and no button.
+    const post = harness.slack.posts[0]!
+    const update = harness.slack.updates[0]!
+    expect(update.channel).toBe(post.channel)
+    expect(update.ts).toBe(post.ts)
+    const editedText = harness.updateTexts()[0]!
+    expect(editedText).toContain("Answered in Slack")
+    expect(editedText).toContain("node-postgres")
+    expect(findButtons(update.blocks)).toHaveLength(0)
+
+    // Wire frames for this path are versioned ask.answer and ask.verdict.
+    const verdict = harness.frames.find((f) => f.frame.type === "ask.verdict")?.frame as unknown as Record<
+      string,
+      unknown
+    >
+    expect(verdict).toMatchObject({ v: 1, type: "ask.verdict", toolCallId: "call-radio-1", ok: true })
+  })
+
+  test("non-blank free text emits text and no optionIndexes (overriding any radio choice) and edits the DM", async () => {
+    harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    const handle = harness.openQuestion({ toolCallId: "call-text-1", questions: singleSelectQuestion })
+    await harness.waitForPosts(1)
+    await harness.clickAnswer(0)
+
+    // Even if a radio option is also selected, non-blank custom text wins for single-select.
+    const ack = await harness.submitModal({ optionIndex: 0, text: "Use Bun native SQL instead" })
+    expect(ack.acked).toBe(true)
+    expect(ack.response).toBeUndefined()
+
+    await harness.waitForUpdates(1)
+
+    expect(harness.emittedAnswers).toHaveLength(1)
+    const emitted = harness.emittedAnswers[0]!
+    expect(emitted.toolCallId).toBe("call-text-1")
+    expect(emitted.answers).toEqual([{ questionIndex: 0, text: "Use Bun native SQL instead" }])
+    expect("optionIndexes" in (emitted.answers as Array<Record<string, unknown>>)[0]!).toBe(false)
+    expect(handle.externalAnswer).toEqual(emitted)
+
+    const update = harness.slack.updates[0]!
+    const editedText = harness.updateTexts()[0]!
+    expect(editedText).toContain("Answered in Slack")
+    expect(editedText).toContain("Use Bun native SQL instead")
+    expect(findButtons(update.blocks)).toHaveLength(0)
+  })
+
+  test("submitting with neither a radio choice nor non-blank text returns a modal validation error and sends nothing", async () => {
+    harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    harness.openQuestion({ toolCallId: "call-empty-1", questions: singleSelectQuestion })
+    await harness.waitForPosts(1)
+    await harness.clickAnswer(0)
+
+    const ack = await harness.submitModal({ text: "   " })
+    expect(ack.acked).toBe(true)
+    expect(ack.response).toMatchObject({ response_action: "errors" })
+
+    await Bun.sleep(50)
+    expect(harness.emittedAnswers).toHaveLength(0)
+    expect(harness.slack.updates).toHaveLength(0)
+    expect(harness.frames.some((f) => f.frame.type === "ask.answer")).toBe(false)
+  })
+})

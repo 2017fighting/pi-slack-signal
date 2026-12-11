@@ -8,6 +8,7 @@ import { createLogger, type LogLine } from "@pi-slack-signal/core"
 import type {
   SlackAckResponse,
   SlackEphemeral,
+  SlackInputValue,
   SlackInteraction,
   SlackOpenModal,
   SlackPost,
@@ -80,11 +81,15 @@ export interface Harness {
   clickAnswer(postIndex?: number, options?: { userId?: string; triggerId?: string }): Promise<AckResult>
   /** Close the most recently opened modal without submitting. */
   closeModal(options?: { userId?: string }): Promise<AckResult>
+  /** Submit the most recently opened modal with an optional radio option index and/or free text. */
+  submitModal(input: { optionIndex?: number; text?: string; userId?: string }): Promise<AckResult>
   waitForConnect(): Promise<void>
   /** Cut every live plugin socket, the way a dropped connection would. */
   dropConnections(): void
   waitForPosts(count: number): Promise<void>
+  waitForUpdates(count: number): Promise<void>
   postTexts(): string[]
+  updateTexts(): string[]
   extensionLog(): LogLine[]
   close(): Promise<void>
 }
@@ -195,10 +200,47 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
         privateMetadata: String(modal.view.private_metadata ?? ""),
       })
     },
+    submitModal: async ({ optionIndex, text, userId }) => {
+      const modal = slack.modals.at(-1)
+      if (!modal) throw new Error("no opened modal to submit")
+      const blocks = modal.view.blocks as Array<{
+        block_id?: string
+        element?: { type?: string; action_id?: string; options?: Array<{ value: string }> }
+      }>
+      const radioBlock = blocks.find((b) => b.element?.type === "radio_buttons")
+      const textBlock = blocks.find((b) => b.element?.type === "plain_text_input")
+      const values: Record<string, Record<string, SlackInputValue>> = {}
+      if (radioBlock?.block_id && radioBlock.element?.action_id) {
+        const picked = optionIndex !== undefined ? radioBlock.element.options?.[optionIndex] : undefined
+        values[radioBlock.block_id] = {
+          [radioBlock.element.action_id]: {
+            type: "radio_buttons",
+            selected_option: picked ? { value: picked.value } : null,
+          },
+        }
+      }
+      if (textBlock?.block_id && textBlock.element?.action_id) {
+        values[textBlock.block_id] = {
+          [textBlock.element.action_id]: {
+            type: "plain_text_input",
+            value: text ?? null,
+          },
+        }
+      }
+      return dispatchInteraction({
+        type: "view_submission",
+        userId: userId ?? TEST_USER,
+        callbackId: modal.view.callback_id,
+        privateMetadata: modal.view.private_metadata,
+        values,
+      })
+    },
     waitForConnect: () => waitUntil(() => frames.some((f) => f.frame.type === "session"), "the session frame"),
     dropConnections: () => relay.dropConnections(),
     waitForPosts: (count) => waitUntil(() => slack.posts.length >= count, `${count} Slack post(s)`),
+    waitForUpdates: (count) => waitUntil(() => slack.updates.length >= count, `${count} Slack update(s)`),
     postTexts: () => slack.posts.map((post) => [post.text, ...flatBlocks(post.blocks)].join("\n")),
+    updateTexts: () => slack.updates.map((upd) => [upd.text, ...flatBlocks(upd.blocks)].join("\n")),
     extensionLog: () => readLog(logFile),
     close: async () => {
       controller.stop()
