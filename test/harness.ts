@@ -30,6 +30,8 @@ export interface HarnessOptions {
   relayHeartbeatMs?: number
   /** How long the relay lets an instance stay silent before it is gone. */
   staleAfterMs?: number
+  /** How long the extension waits for `tool_result` after `blocked: false` before degrading. */
+  resultWaitMs?: number
 }
 
 export interface AskPromptQuestion {
@@ -171,6 +173,7 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
       ...(options.env && "PISIG_TOKEN" in options.env ? {} : { PISIG_TOKEN: TEST_TOKEN }),
     },
     logFile,
+    resultWaitMs: options.resultWaitMs,
   })
 
   const dispatchInteraction = async (interaction: SlackInteraction): Promise<AckResult> => {

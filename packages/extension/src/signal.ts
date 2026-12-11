@@ -61,6 +61,8 @@ export interface SignalOptions {
   /** A dial the host can turn off in a test, or a session that never mirrors. */
   enabled?: boolean
   now?: () => number
+  /** How long to wait for `tool_result` after `blocked: false` before a status-only edit. */
+  resultWaitMs?: number
 }
 
 export interface SignalController {

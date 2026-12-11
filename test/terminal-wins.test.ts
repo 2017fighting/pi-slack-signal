@@ -183,3 +183,57 @@ describe("when the terminal cancels first", () => {
     expect(JSON.stringify([...extLogs, ...relayLogs])).not.toContain(TEST_TOKEN)
   })
 })
+
+describe("when tool_result never arrives", () => {
+  test("degrades to a status-only edit within the bounded wait and removes the Answer button", async () => {
+    harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" }, resultWaitMs: 80 })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    const handle = harness.openQuestion({ toolCallId: "call-missing-res-1", questions: singleQuestion })
+    await harness.waitForPosts(1)
+    const post = harness.slack.posts[0]!
+
+    const closedAt = Date.now()
+    handle.closeFromTerminal()
+
+    // Still inside the wait window: no status-only degradation yet.
+    await Bun.sleep(20)
+    expect(harness.slack.updates).toHaveLength(0)
+
+    await harness.waitForUpdates(1)
+    expect(Date.now() - closedAt).toBeLessThan(1000)
+
+    const update = harness.slack.updates[0]!
+    expect(update.channel).toBe(post.channel)
+    expect(update.ts).toBe(post.ts)
+    expect(findButtons(update.blocks)).toHaveLength(0)
+
+    const editedText = harness.updateTexts()[0]!
+    expect(editedText).toContain("Closed in the terminal")
+    expect(editedText).toContain("Which database driver should we use?")
+    expect(editedText).not.toContain("Postgres.js")
+    expect(editedText).not.toContain("node-postgres")
+
+    const closedFrames = harness.frames.filter((f) => f.frame.type === "ask.closed")
+    expect(closedFrames).toHaveLength(1)
+    expect(closedFrames[0]!.frame).toMatchObject({
+      v: 1,
+      type: "ask.closed",
+      toolCallId: "call-missing-res-1",
+      outcome: "unknown",
+    })
+
+    const stored = await harness.store.getQuestion("call-missing-res-1")
+    expect(stored?.state).not.toBe("pending")
+
+    // A late tool_result after degradation must not emit a duplicate ask.closed or edit.
+    handle.deliverResult({
+      cancelled: false,
+      answers: [{ questionIndex: 0, kind: "option", answer: "Postgres.js" }],
+    })
+    await Bun.sleep(50)
+    expect(harness.frames.filter((f) => f.frame.type === "ask.closed")).toHaveLength(1)
+    expect(harness.slack.updates).toHaveLength(1)
+  })
+})
