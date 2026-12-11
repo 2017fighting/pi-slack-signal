@@ -5,7 +5,15 @@ import { join } from "node:path"
 import { createRelay, type Relay } from "../packages/relay/src/relay.ts"
 import { createSignal, type SignalController } from "../packages/extension/src/signal.ts"
 import { createLogger, type LogLine } from "@pi-slack-signal/core"
-import type { SlackPost, SlackSurface } from "../packages/relay/src/slack.ts"
+import type {
+  SlackAckResponse,
+  SlackEphemeral,
+  SlackInteraction,
+  SlackOpenModal,
+  SlackPost,
+  SlackSurface,
+  SlackUpdate,
+} from "../packages/relay/src/slack.ts"
 import type { Store } from "../packages/relay/src/store.ts"
 import { memoryStore } from "../packages/relay/src/store.ts"
 
@@ -40,26 +48,8 @@ export interface OpenQuestionHandle {
 
 export interface AckResult {
   acked: boolean
-  response: unknown
+  response: SlackAckResponse
   elapsedMs: number
-}
-
-export interface RecordedUpdate {
-  channel: string
-  ts: string
-  text: string
-  blocks: unknown[]
-}
-
-export interface RecordedModal {
-  triggerId: string
-  view: Record<string, unknown>
-}
-
-export interface RecordedEphemeral {
-  channel: string
-  user: string
-  text: string
 }
 
 /**
@@ -103,9 +93,9 @@ export interface Slack extends SlackSurface {
   /** Every post the relay made, with the ts Slack answered with. */
   posts: Array<SlackPost & { ts: string }>
   opens: string[]
-  updates: RecordedUpdate[]
-  modals: RecordedModal[]
-  ephemerals: RecordedEphemeral[]
+  updates: SlackUpdate[]
+  modals: SlackOpenModal[]
+  ephemerals: SlackEphemeral[]
 }
 
 export async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
@@ -150,17 +140,15 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
     logFile,
   })
 
-  const dispatchInteraction = async (interaction: Record<string, unknown>): Promise<AckResult> => {
+  const dispatchInteraction = async (interaction: SlackInteraction): Promise<AckResult> => {
     const started = Date.now()
     let acked = false
-    let response: unknown
-    const ack = (payload?: unknown): void => {
+    let response: SlackAckResponse
+    const ack = (payload?: SlackAckResponse): void => {
       acked = true
       response = payload
     }
-    const handler = (relay as unknown as { handleInteraction?: (i: unknown, a: (r?: unknown) => void) => Promise<void> })
-      .handleInteraction
-    if (handler) await handler(interaction, ack)
+    await relay.handleInteraction(interaction, ack)
     return { acked, response, elapsedMs: Date.now() - started }
   }
 
@@ -290,17 +278,17 @@ export function fakeSlack(): Slack {
       slack.posts.push(post)
       return { channel: input.channel, ts: post.ts }
     },
-    async updateMessage(input: RecordedUpdate) {
+    async updateMessage(input) {
       slack.updates.push(input)
       return { channel: input.channel, ts: input.ts }
     },
-    async openModal(input: RecordedModal) {
+    async openModal(input) {
       slack.modals.push(input)
     },
-    async postEphemeral(input: RecordedEphemeral) {
+    async postEphemeral(input) {
       slack.ephemerals.push(input)
     },
-  } as Slack
+  }
   return slack
 }
 

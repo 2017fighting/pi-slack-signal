@@ -1,5 +1,5 @@
 import { createLogger } from "@pi-slack-signal/core"
-import { createRelay } from "./relay.ts"
+import { createRelay, type Relay } from "./relay.ts"
 import { createLiveSlack } from "./slack-live.ts"
 import { valkeyStore } from "./store-valkey.ts"
 
@@ -33,15 +33,17 @@ if (import.meta.main) {
   const env = relayEnv()
   const logger = createLogger({ source: "relay", secrets: [env.token, env.botToken, env.appToken] })
   const store = valkeyStore({ url: env.valkeyUrl, db: env.valkeyDb })
+  let relay: Relay | undefined
   const slack = createLiveSlack({
     botToken: env.botToken,
     appToken: env.appToken,
     allowedUserId: env.allowedUserId,
     logger,
+    onInteraction: (interaction, ack) => relay?.handleInteraction(interaction, ack),
   })
   await slack.start()
 
-  const relay = createRelay({
+  relay = createRelay({
     port: env.port,
     hostname: "0.0.0.0",
     token: env.token,

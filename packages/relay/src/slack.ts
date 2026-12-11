@@ -11,17 +11,102 @@ export interface SlackPost {
   blocks: unknown[]
 }
 
+export interface SlackUpdate {
+  channel: string
+  ts: string
+  text: string
+  blocks: unknown[]
+}
+
+export interface SlackModalView {
+  type: "modal"
+  callback_id: string
+  private_metadata: string
+  title: { type: "plain_text"; text: string }
+  submit: { type: "plain_text"; text: string }
+  close: { type: "plain_text"; text: string }
+  blocks: unknown[]
+}
+
+export interface SlackOpenModal {
+  triggerId: string
+  view: SlackModalView
+}
+
+export interface SlackEphemeral {
+  channel: string
+  user: string
+  text: string
+}
+
+export type SlackAckResponse =
+  | undefined
+  | Record<string, never>
+  | { response_action: "errors"; errors: Record<string, string> }
+
+export type SlackAck = (response?: SlackAckResponse) => Promise<void> | void
+
+export interface SlackInputValue {
+  type?: string
+  selected_option?: { value: string } | null
+  selected_options?: Array<{ value: string }>
+  value?: string | null
+}
+
+export interface SlackBlockActionEvent {
+  type: "block_actions"
+  userId: string
+  triggerId: string
+  actionId: string
+  value: string
+  channelId?: string
+  messageTs?: string
+}
+
+export interface SlackViewSubmissionEvent {
+  type: "view_submission"
+  userId: string
+  callbackId: string
+  privateMetadata: string
+  values: Record<string, Record<string, SlackInputValue>>
+}
+
+export interface SlackViewClosedEvent {
+  type: "view_closed"
+  userId: string
+  callbackId: string
+  privateMetadata: string
+}
+
+export type SlackInteraction = SlackBlockActionEvent | SlackViewSubmissionEvent | SlackViewClosedEvent
+
 export interface SlackSurface {
   /** The DM's channel id. A DM has no channel id in configuration: it is opened. */
   openConversation(input: { userId: string }): Promise<{ channelId: string }>
   postMessage(input: SlackPost): Promise<{ channel: string; ts: string }>
+  updateMessage(input: SlackUpdate): Promise<{ channel: string; ts: string }>
+  openModal(input: SlackOpenModal): Promise<void>
+  postEphemeral(input: SlackEphemeral): Promise<void>
 }
 
 /** Slack's own cap on a `section` block's text; longer text is cut, not rejected. */
 export const SLACK_SECTION_LIMIT = 3000
+/** Slack's hard limit on modal option labels and descriptions. */
+export const SLACK_OPTION_TEXT_LIMIT = 75
 
 /** Action id for the single `Answer` button on a pending question card. */
 export const ANSWER_ACTION_ID = "pisig_answer"
+export const ANSWER_MODAL_CALLBACK_ID = "pisig_answer_modal"
+export const CHOICE_ACTION_ID = "choice"
+export const TEXT_ACTION_ID = "text"
+
+export function questionChoiceBlockId(questionIndex: number): string {
+  return `q_${questionIndex}_choice`
+}
+
+export function questionTextBlockId(questionIndex: number): string {
+  return `q_${questionIndex}_text`
+}
 
 /** Where the plugin cut the assistant text, so the reader knows nothing was lost silently. */
 export const TRUNCATED = "_… truncated at PISIG_NOTICE_CHARS_"
@@ -132,6 +217,117 @@ export function questionText(input: {
 }): string {
   const summary = input.questions.map((q) => q.question).join(" / ")
   return `pi needs an answer · ${input.machine} · ${input.shortSessionId}: ${summary}`
+}
+
+/**
+ * The answer modal opened by `Answer`. Every question gets a choice control and
+ * an optional free-text field; there is intentionally no decline control.
+ */
+export function questionModal(input: { toolCallId: string; questions: AskQuestion[] }): SlackModalView {
+  const blocks: unknown[] = []
+  for (const q of input.questions) {
+    blocks.push({
+      type: "input",
+      block_id: questionChoiceBlockId(q.index),
+      optional: true,
+      label: { type: "plain_text", text: truncatePlain(q.question, 2000) },
+      element: {
+        type: "radio_buttons",
+        action_id: CHOICE_ACTION_ID,
+        options: q.options.map((opt) => ({
+          value: String(opt.index),
+          text: { type: "plain_text", text: truncatePlain(opt.label, SLACK_OPTION_TEXT_LIMIT) },
+          ...(opt.description
+            ? { description: { type: "plain_text", text: truncatePlain(opt.description, SLACK_OPTION_TEXT_LIMIT) } }
+            : {}),
+        })),
+      },
+    })
+    blocks.push({
+      type: "input",
+      block_id: questionTextBlockId(q.index),
+      optional: true,
+      label: { type: "plain_text", text: "Or answer in your own words" },
+      element: {
+        type: "plain_text_input",
+        action_id: TEXT_ACTION_ID,
+        placeholder: { type: "plain_text", text: "Leave blank to use your choice above" },
+      },
+    })
+  }
+
+  return {
+    type: "modal",
+    callback_id: ANSWER_MODAL_CALLBACK_ID,
+    private_metadata: input.toolCallId,
+    title: { type: "plain_text", text: "Answer pi" },
+    submit: { type: "plain_text", text: "Submit" },
+    close: { type: "plain_text", text: "Cancel" },
+    blocks,
+  }
+}
+
+/** Parse a raw Slack Socket Mode `interactive` payload into a typed interaction. */
+export function parseSlackInteraction(body: unknown): SlackInteraction | undefined {
+  if (!body || typeof body !== "object") return undefined
+  const payload = body as Record<string, unknown>
+  const user = payload.user as { id?: unknown } | undefined
+  if (typeof user?.id !== "string") return undefined
+
+  if (payload.type === "block_actions") {
+    const actions = Array.isArray(payload.actions) ? payload.actions : []
+    const first = actions[0] as { action_id?: unknown; value?: unknown } | undefined
+    if (typeof payload.trigger_id !== "string") return undefined
+    if (typeof first?.action_id !== "string" || typeof first?.value !== "string") return undefined
+    const channel = payload.channel as { id?: unknown } | undefined
+    const message = payload.message as { ts?: unknown } | undefined
+    return {
+      type: "block_actions",
+      userId: user.id,
+      triggerId: payload.trigger_id,
+      actionId: first.action_id,
+      value: first.value,
+      ...(typeof channel?.id === "string" ? { channelId: channel.id } : {}),
+      ...(typeof message?.ts === "string" ? { messageTs: message.ts } : {}),
+    }
+  }
+
+  if (payload.type === "view_submission") {
+    const view = payload.view as {
+      callback_id?: unknown
+      private_metadata?: unknown
+      state?: { values?: unknown }
+    } | undefined
+    if (typeof view?.callback_id !== "string" || typeof view?.private_metadata !== "string") return undefined
+    const values =
+      view.state?.values && typeof view.state.values === "object"
+        ? (view.state.values as Record<string, Record<string, SlackInputValue>>)
+        : {}
+    return {
+      type: "view_submission",
+      userId: user.id,
+      callbackId: view.callback_id,
+      privateMetadata: view.private_metadata,
+      values,
+    }
+  }
+
+  if (payload.type === "view_closed") {
+    const view = payload.view as { callback_id?: unknown; private_metadata?: unknown } | undefined
+    if (typeof view?.callback_id !== "string" || typeof view?.private_metadata !== "string") return undefined
+    return {
+      type: "view_closed",
+      userId: user.id,
+      callbackId: view.callback_id,
+      privateMetadata: view.private_metadata,
+    }
+  }
+
+  return undefined
+}
+
+function truncatePlain(text: string, limit: number): string {
+  return text.length <= limit ? text : `${text.slice(0, Math.max(1, limit - 1))}…`
 }
 
 /**

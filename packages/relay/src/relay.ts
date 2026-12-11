@@ -14,8 +14,15 @@ import {
   type SessionFrame,
   decodePluginFrame,
 } from "@pi-slack-signal/protocol"
-import type { SlackSurface } from "./slack.ts"
-import { noticeBlocks, noticeText, questionBlocks, questionText } from "./slack.ts"
+import type { SlackAck, SlackInteraction, SlackSurface } from "./slack.ts"
+import {
+  ANSWER_ACTION_ID,
+  noticeBlocks,
+  noticeText,
+  questionBlocks,
+  questionModal,
+  questionText,
+} from "./slack.ts"
 import type { Presence, Store } from "./store.ts"
 
 export const SERVER_VERSION = "0.1.0"
@@ -48,6 +55,8 @@ export interface Relay {
   close(): Promise<void>
   /** Cut every live plugin socket, as a network drop or a restart does. */
   dropConnections(): void
+  /** Handle a Slack interactive event (`block_actions`, `view_submission`, `view_closed`). */
+  handleInteraction(interaction: SlackInteraction, ack: SlackAck): Promise<void>
 }
 
 interface SocketData {
@@ -220,6 +229,68 @@ export function createRelay(options: RelayOptions): Relay {
     })
   }
 
+  async function handleInteraction(interaction: SlackInteraction, ack: SlackAck): Promise<void> {
+    if (interaction.userId !== options.allowedUserId) {
+      await ack()
+      log("slack.not_allowed", { user: interaction.userId, type: interaction.type }, "warn")
+      return
+    }
+
+    if (interaction.type === "block_actions") {
+      await ack()
+      if (interaction.actionId !== ANSWER_ACTION_ID) return
+      const record = await store.getQuestion(interaction.value)
+      if (!record) {
+        log("ask.click.missing", { toolCallId: interaction.value, userId: interaction.userId }, "warn")
+        if (interaction.channelId) {
+          await slack.postEphemeral({
+            channel: interaction.channelId,
+            user: interaction.userId,
+            text: "This question is no longer available.",
+          })
+        }
+        return
+      }
+      if (record.state !== "pending") {
+        log("ask.click.stale", { toolCallId: record.toolCallId, state: record.state })
+        await slack.postEphemeral({
+          channel: record.channel,
+          user: interaction.userId,
+          text: "This question was already answered.",
+        })
+        return
+      }
+      const live = (await store.getPresence(record.instanceId)) !== undefined && sockets.has(record.instanceId)
+      if (!live) {
+        log("ask.click.offline", { instanceId: record.instanceId, toolCallId: record.toolCallId }, "warn")
+        await slack.postEphemeral({
+          channel: record.channel,
+          user: interaction.userId,
+          text: "This pi session is not currently connected.",
+        })
+        return
+      }
+      await slack.openModal({
+        triggerId: interaction.triggerId,
+        view: questionModal({ toolCallId: record.toolCallId, questions: record.questions }),
+      })
+      log("ask.modal.open", {
+        instanceId: record.instanceId,
+        toolCallId: record.toolCallId,
+        userId: interaction.userId,
+      })
+      return
+    }
+
+    if (interaction.type === "view_closed") {
+      await ack()
+      log("ask.modal.closed", { toolCallId: interaction.privateMetadata, userId: interaction.userId })
+      return
+    }
+
+    await ack()
+  }
+
   const server = Bun.serve<SocketData>({
     hostname: options.hostname ?? "127.0.0.1",
     port: options.port ?? 0,
@@ -325,6 +396,7 @@ export function createRelay(options: RelayOptions): Relay {
     dropConnections() {
       for (const socket of [...sockets.values()]) socket.close(1006, "dropped")
     },
+    handleInteraction,
     async close() {
       clearInterval(heartbeat)
       clearInterval(sweep)
