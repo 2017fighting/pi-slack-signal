@@ -43,18 +43,82 @@ export interface LiveSlackOptions {
   /** Required for Socket Mode: Slack's own app-level token, `xapp-…`. */
   appToken: string
   logger: Logger
-  /** The one Slack user allowed to act. Every other sender is ignored. */
+  /**
+   * The one Slack user allowed to act. An interaction from anyone else is
+   * refused here; a DM is left to the relay, which names it `reply.ignored`.
+   */
   allowedUserId: string
-  /** An inbound DM message for the allowlisted user, with its `eventId` for dedupe. */
+  /**
+   * An inbound DM message, whoever sent it, with its `eventId` for dedupe.
+   * Whether the sender may act is the relay's call, not this client's.
+   */
   onMessage?: (event: SlackMessageEvent) => Promise<void> | void
   /** An inbound Socket Mode interactive payload (`block_actions`, `view_submission`, `view_closed`). */
   onInteraction?: (interaction: SlackInteraction, ack: SlackAck) => Promise<void> | void
+}
+
+/**
+ * One Socket Mode envelope as Slack delivers it: the acknowledgement, the
+ * envelope type, and the body a `slack_event` carries.
+ */
+export interface SocketModeEvent {
+  /** Slack's acknowledgement for this envelope; a bot drops it until replied to. */
+  ack: () => Promise<void>
+  type: string
+  body?: unknown
 }
 
 export interface LiveSlack extends SlackSurface {
   /** Start Socket Mode. Resolves once Slack has acknowledged the connection. */
   start(): Promise<void>
   close(): Promise<void>
+}
+
+/**
+ * One Socket Mode envelope, routed. Kept beside `createLiveSlack` and exported
+ * so the boundary Slack actually calls can be driven without a socket.
+ */
+export async function handleSocketModeEvent(
+  options: LiveSlackOptions,
+  incoming: SocketModeEvent,
+): Promise<void> {
+  const { ack, type, body } = incoming
+
+  // Interactive payloads are routed without pre-acking so `view_submission`
+  // can reply with `response_action: "errors"` when needed.
+  if (type === "interactive") {
+    const interaction = parseSlackInteraction(body)
+    if (!interaction) {
+      await ack()
+      return
+    }
+    if (interaction.userId !== options.allowedUserId) {
+      await ack()
+      options.logger.warn("slack.not_allowed", { user: interaction.userId })
+      return
+    }
+    if (!options.onInteraction) {
+      await ack()
+      return
+    }
+    await options.onInteraction(interaction, ack as SlackAck)
+    return
+  }
+
+  await ack()
+  if (type !== "events_api" || !body || typeof body !== "object") return
+  const envelope = body as { event_id?: unknown; event?: Record<string, unknown> }
+  const eventId = typeof envelope.event_id === "string" ? envelope.event_id : undefined
+  const payload = envelope.event
+  if (!payload) return
+  // Read the envelope before deciding anything: a bot post or an edit is not a
+  // message at all, and a stranger's DM is the relay's to refuse by name
+  // (`reply.ignored`), not this client's to drop.
+  const message = readMessageEvent(payload, eventId)
+  if (!message) return
+  // The event id travelled with the message: the relay dedupes it against the
+  // store, so a restart or a second relay copy cannot handle it twice.
+  await options.onMessage?.(message)
 }
 
 export function createLiveSlack(options: LiveSlackOptions): LiveSlack {
@@ -105,45 +169,8 @@ export function createLiveSlack(options: LiveSlackOptions): LiveSlack {
     },
 
     async start() {
-      // Every Socket Mode envelope passes through `slack_event`: route
-      // interactive payloads without pre-acking so `view_submission` can reply
-      // with `response_action: "errors"` when needed.
-      socket.on("slack_event", async ({ ack, type, body }) => {
-        if (type === "interactive") {
-          const interaction = parseSlackInteraction(body)
-          if (!interaction) {
-            await ack()
-            return
-          }
-          if (interaction.userId !== options.allowedUserId) {
-            await ack()
-            options.logger.warn("slack.not_allowed", { user: interaction.userId })
-            return
-          }
-          if (!options.onInteraction) {
-            await ack()
-            return
-          }
-          await options.onInteraction(interaction, ack as SlackAck)
-          return
-        }
-
-        await ack()
-        if (type !== "events_api" || !body || typeof body !== "object") return
-        const envelope = body as { event_id?: unknown; event?: Record<string, unknown> }
-        const eventId = typeof envelope.event_id === "string" ? envelope.event_id : undefined
-        const payload = envelope.event
-        if (!payload) return
-        const user = typeof payload.user === "string" ? payload.user : undefined
-        if (user !== options.allowedUserId) {
-          options.logger.warn("slack.not_allowed", { user: user ?? "(none)" })
-          return
-        }
-        // The event id travels with the message: the relay dedupes it against the
-        // store, so a restart or a second relay copy cannot handle it twice.
-        const message = readMessageEvent(payload, eventId)
-        if (message) await options.onMessage?.(message)
-      })
+      // Every Socket Mode envelope passes through `slack_event`.
+      socket.on("slack_event", (event) => handleSocketModeEvent(options, event))
       await socket.start()
       options.logger.info("slack.socket_mode", { connected: true })
     },
