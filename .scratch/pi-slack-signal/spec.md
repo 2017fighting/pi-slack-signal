@@ -161,7 +161,8 @@ required to ship.
 
 **One message shape per event.** The message is the readable artifact (questions, option
 descriptions, previews, a single Answer button); the modal is the only input path. There are
-no inline option buttons, no threaded free-text answers and no second message per question.
+no inline option buttons, no free-text answer in a thread — threads belong to notices — and
+no second message per question.
 
 **Timing.** A question is posted only if it is still open after a configurable delay
 (default 30 s); the questionnaire's close event cancels a pending post. A settled notice is
@@ -176,10 +177,41 @@ degradation if it never arrives.
 the instance is settled, consumed on the first accepted reply, then edited to "continued" and
 refused forever. No queueing, no steering.
 
-**State.** Valkey, db 4, `pisig:` prefix: instance presence, question↔message mapping,
-settled↔message mapping, and Slack event dedupe. The relay is stateless; a restart rebuilds
-from Valkey plus the plugin's re-announcement, and the `toolCallId` key makes re-posting a
-no-op.
+**Contracts.** The two sides speak JSON frames over one WebSocket, each carrying a version
+and evolving append-only.
+
+| Direction | Frames |
+| --- | --- |
+| plugin → relay | `hello`, `session`, `ask.open`, `ask.verdict`, `ask.closed`, `settled`, `reply.ack`, `session.end`, `pong` |
+| relay → plugin | `hello.ok`, `ask.answer`, `reply`, `ping`, `revoked` |
+
+`ask.answer` carries upstream's answer payload untouched — a list of `questionIndex` with
+optional `optionIndexes` and `text` — so no translation layer can drift. A question message
+moves through exactly these states, and the `Answer` button exists only in the first:
+
+| State | Meaning |
+| --- | --- |
+| `pending` | answerable from Slack |
+| `answered-slack`, `answered-terminal`, `cancelled-terminal` | settled; the answers are rendered into the message |
+| `expired` | the session ended; nothing is accepted |
+| `settled` → `continued` | a notice, and its one consumed reply |
+
+State lives in Valkey under a `pisig:` prefix in db 4 (1–3 belong to authelia, outline and
+immich in this cluster): instance presence with a heartbeat TTL, a question keyed by
+`toolCallId`, a message keyed by its `ts`, a notice keyed by its id, and a dedupe key per
+Slack `event_id`. Presence is the only liveness authority: an instance is live iff its key
+exists with a fresh heartbeat, and a message is answerable iff its state is `pending` and
+its instance is live.
+
+**One gate.** Whoever answers first wins, and the question plugin adjudicates: the relay
+sends the answer, reads the verdict and renders a refusal as "already answered" — it never
+picks a winner itself. Failure follows the same rule: a relay outage costs the mirror, never
+the terminal, and a restart rebuilds from Valkey plus the plugin's re-announcement, with
+`toolCallId` making a re-post a no-op.
+
+**One inbound path.** Slack is outbound (Socket Mode). The plugin's WebSocket is the only
+inbound hop, and the cluster treats it as a machine hop — a gated hostname declaring that
+path, with the credential checked by the relay rather than by the edge.
 
 **Packaging.** The repository is a workspace whose root declares the pi package exactly like
 the pi-switch repository does: `pi.extensions` points at the extension source, runtime
