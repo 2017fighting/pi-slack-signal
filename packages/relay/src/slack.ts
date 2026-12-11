@@ -105,12 +105,58 @@ export interface SlackSurface {
 export const SLACK_SECTION_LIMIT = 3000
 /** Slack's hard limit on modal option labels and descriptions. */
 export const SLACK_OPTION_TEXT_LIMIT = 75
+/** Slack's hard limit on a modal option's `value`. */
+export const SLACK_OPTION_VALUE_LIMIT = 150
+/** Slack's documented caps on a message: blocks per message, and characters across them. */
+export const SLACK_BLOCK_LIMIT = 50
+export const SLACK_MESSAGE_TEXT_BUDGET = 40_000
 
 /** Action id for the single `Answer` button on a pending question card. */
 export const ANSWER_ACTION_ID = "pisig_answer"
 export const ANSWER_MODAL_CALLBACK_ID = "pisig_answer_modal"
 export const CHOICE_ACTION_ID = "choice"
 export const TEXT_ACTION_ID = "text"
+
+/** Marker on an option whose preview could not be joined from the tool call. */
+export const PREVIEW_UNAVAILABLE = "preview available in the terminal"
+/** Marker on a preview the budget cut, and on a message the budget cut. */
+export const PREVIEW_TRUNCATED = "_… preview truncated_"
+export const MESSAGE_TRUNCATED = "_… message truncated_"
+
+/**
+ * How many characters one option's preview may occupy in the message, measured
+ * from this repository rather than guessed; `bun run scripts/measure-preview-budget.ts`
+ * re-derives it. Preview-shaped content here (fences, paragraphs of 200+ characters
+ * and contiguous code regions across every `.md` and `.ts` file) has a median of
+ * 312 characters, a 90th percentile of 768, a 99th percentile of 2,256 and a
+ * maximum of 7,473. At 1,600 about 1.6% of previews are cut, and the largest
+ * questionnaire the tool allows — sixteen previews — still fits under Slack's
+ * per-message budget with room for every question and option.
+ */
+export const PREVIEW_CHARS = 1600
+
+/**
+ * The 0-based option indexes a question's control came back with, in authored
+ * order: one from a radio group, many from a checkbox group. Anything that is
+ * not one of this question's options is dropped rather than trusted.
+ */
+function chosenIndexes(state: SlackInputValue | undefined, optionCount: number): number[] {
+  const raw =
+    state?.type === "check_boxes"
+      ? (state.selected_options ?? []).map((option) => option.value)
+      : state?.selected_option?.value !== undefined
+        ? [state.selected_option.value]
+        : []
+
+  const picked: number[] = []
+  for (const value of raw) {
+    const index = Number.parseInt(value, 10)
+    if (!Number.isInteger(index) || index < 0 || index >= optionCount) continue
+    if (picked.includes(index)) continue
+    picked.push(index)
+  }
+  return picked
+}
 
 export function questionChoiceBlockId(questionIndex: number): string {
   return `q_${questionIndex}_choice`
@@ -235,8 +281,32 @@ export function noticeText(input: {
 }
 
 /**
- * Pending question DM blocks: header naming the terminal, each question with
- * every option's label and full description, and one `Answer` button.
+ * One question rendered as markdown lines: the question, every option's label
+ * and full description, then each preview as a fenced block under the option
+ * that carries it. Returned as lines rather than a block so the caller can pack
+ * them into Slack's section cap without cutting a question in half.
+ */
+function questionLines(q: AskQuestion): string[] {
+  const head = [
+    `*${q.question}*`,
+    ...q.options.map((opt) => `• *${opt.label}*${opt.description ? `: ${opt.description}` : ""}`),
+  ]
+
+  for (const opt of q.options) {
+    if (opt.preview !== undefined && opt.preview.length > 0) {
+      head.push(...fence(opt.preview), "")
+    } else if (opt.hasPreview) {
+      head.push(`_${PREVIEW_UNAVAILABLE} · ${opt.label}_`, "")
+    }
+  }
+  return head
+}
+
+/**
+ * Pending question DM blocks: header naming the terminal, every question of the
+ * one call in authored order, and one `Answer` button. A question is rendered
+ * into as many contiguous sections as it needs and never shares a section with
+ * another question, so a split can only ever fall inside one question.
  */
 export function questionBlocks(input: {
   machine: string
@@ -255,15 +325,33 @@ export function questionBlocks(input: {
     },
   ]
 
+  // Leave room for the header and the button; the rest is the questions' budget,
+  // spent in the two currencies Slack counts: blocks and characters.
+  const budget = SLACK_MESSAGE_TEXT_BUDGET - 400
+  const blockBudget = SLACK_BLOCK_LIMIT - 2
+  let used = 0
+  let cut = false
+
   for (const q of input.questions) {
-    const lines = [
-      `*${q.question}*`,
-      ...q.options.map((opt) => (opt.description ? `• *${opt.label}*: ${opt.description}` : `• *${opt.label}*`)),
-    ]
-    blocks.push({
-      type: "section",
-      text: { type: "mrkdwn", text: clamp(lines.join("\n")) },
-    })
+    for (const group of packQuestion(questionLines(q), SLACK_SECTION_LIMIT)) {
+      const text = group.join("\n")
+      const room = budget - used
+      if (room <= 0 || blocks.length >= blockBudget) {
+        cut = true
+        break
+      }
+      if (text.length > room) {
+        const marker = `\n${MESSAGE_TRUNCATED}`
+        const kept = text.slice(0, Math.max(0, room - marker.length))
+        blocks.push({ type: "section", text: { type: "mrkdwn", text: `${kept}${marker}` } })
+        used = budget
+        cut = true
+        break
+      }
+      blocks.push({ type: "section", text: { type: "mrkdwn", text } })
+      used += text.length
+    }
+    if (cut) break
   }
 
   blocks.push({
@@ -280,6 +368,92 @@ export function questionBlocks(input: {
   })
 
   return blocks
+}
+
+/**
+ * A preview as a fenced markdown block, cut at PREVIEW_CHARS with a marker. The
+ * fence is closed with the language the preview opened with so Slack renders it
+ * as code even after the cut.
+ */
+function fence(preview: string): string[] {
+  const opening = preview.match(/^```([^\n]*)\n/)
+  const language = opening?.[1] ?? ""
+  const body = (opening ? preview.slice(opening[0].length) : preview).replace(/```\s*$/, "").replace(/\n$/, "")
+  if (body.length <= PREVIEW_CHARS) return ["```" + language, body, "```"]
+  return ["```" + language, body.slice(0, PREVIEW_CHARS), "```", PREVIEW_TRUNCATED]
+}
+
+/**
+ * The lines grouped into the units a block split must not separate: a fenced
+ * code block is one unit and stays whole, because Slack renders markdown per
+ * block and a fence split across two renders as broken code in both.
+ */
+function unitsOf(lines: string[]): string[][] {
+  const units: string[][] = []
+  let fence: string[] | undefined
+  for (const line of lines) {
+    if (fence) {
+      fence.push(line)
+      if (line.trimEnd() === "```") {
+        units.push(fence)
+        fence = undefined
+      }
+      continue
+    }
+    if (line.startsWith("```")) {
+      fence = [line]
+      continue
+    }
+    units.push([line])
+  }
+  // An unclosed fence still travels whole rather than being dropped.
+  if (fence) units.push(fence)
+  return units
+}
+
+/** A section's worth of one question: its lines, cut at a word boundary where a single line does not fit. */
+function packQuestion(lines: string[], limit: number): string[][] {
+  const blocks: string[][] = []
+  let current: string[] = []
+  let length = 0
+
+  const push = (): void => {
+    if (current.length > 0) blocks.push(current)
+    current = []
+    length = 0
+  }
+
+  for (const unit of unitsOf(lines)) {
+    for (const line of unit) {
+      // A prose line can outgrow one section on its own: a description has no
+      // schema cap, so it is cut at a word boundary rather than truncated.
+      const pieces = line.length <= limit ? [line] : pieceOf(line, limit)
+      for (const piece of pieces) {
+        if (current.length > 0 && length + piece.length + 1 > limit) push()
+        current.push(piece)
+        length += piece.length + 1
+      }
+    }
+    // A fence closes its section, so the next unit starts on a fresh block.
+    if (unit.length > 1) push()
+  }
+  push()
+  return blocks
+}
+
+/** One text line as the one or more strings that each fit inside `limit`, cut at spaces where it can. */
+function pieceOf(line: string, limit: number): string[] {
+  const pieces: string[] = []
+  let rest = line
+  while (rest.length > limit) {
+    const slice = rest.slice(0, limit)
+    const boundary = slice.lastIndexOf(" ")
+    const end = boundary > 0 ? boundary : limit
+    pieces.push(rest.slice(0, end))
+    rest = rest.slice(end).replace(/^ +/, "")
+  }
+  if (rest.length > 0) pieces.push(rest)
+  return pieces
 }
 
 /** Fallback text for a pending question notification. */
@@ -305,10 +479,13 @@ export function questionModal(input: { toolCallId: string; questions: AskQuestio
       optional: true,
       label: { type: "plain_text", text: truncatePlain(q.question, 2000) },
       element: {
-        type: "radio_buttons",
+        // The control matches the question: one choice for single-select, many
+        // for multi-select. Each option carries its own index as its value, so
+        // nothing downstream has to match on a label.
+        type: q.multiSelect ? "check_boxes" : "radio_buttons",
         action_id: CHOICE_ACTION_ID,
         options: q.options.map((opt) => ({
-          value: String(opt.index),
+          value: truncatePlain(String(opt.index), SLACK_OPTION_VALUE_LIMIT),
           text: { type: "plain_text", text: truncatePlain(opt.label, SLACK_OPTION_TEXT_LIMIT) },
           ...(opt.description
             ? { description: { type: "plain_text", text: truncatePlain(opt.description, SLACK_OPTION_TEXT_LIMIT) } }
@@ -359,14 +536,28 @@ export function extractModalAnswers(
     const textState = values[textBlock]?.[TEXT_ACTION_ID]
 
     const rawText = typeof textState?.value === "string" ? textState.value.trim() : ""
-    const rawChoice = choiceState?.selected_option?.value
-    const parsedChoice = rawChoice !== undefined ? Number.parseInt(rawChoice, 10) : Number.NaN
-    const validChoice = Number.isInteger(parsedChoice) && parsedChoice >= 0 && parsedChoice < q.options.length
+    const picked = chosenIndexes(choiceState, q.options.length)
+
+    // Single-select takes text *or* a choice, never both (upstream refuses the
+    // pair), so non-blank text overrides the radio. Multi-select takes both:
+    // "these two, plus this nuance" is a real answer.
+    if (q.multiSelect) {
+      if (picked.length === 0 && rawText.length === 0) {
+        errors[choiceBlock] = "Choose at least one option or write an answer."
+        continue
+      }
+      answers.push({
+        questionIndex: q.index,
+        ...(picked.length > 0 ? { optionIndexes: picked } : {}),
+        ...(rawText.length > 0 ? { text: rawText } : {}),
+      })
+      continue
+    }
 
     if (rawText.length > 0) {
       answers.push({ questionIndex: q.index, text: rawText })
-    } else if (validChoice) {
-      answers.push({ questionIndex: q.index, optionIndexes: [parsedChoice] })
+    } else if (picked.length > 0) {
+      answers.push({ questionIndex: q.index, optionIndexes: [picked[0]!] })
     } else {
       errors[choiceBlock] = "Choose an option or write an answer."
     }

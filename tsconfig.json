@@ -19,5 +19,5 @@
       "@pi-slack-signal/extension": ["./packages/extension/src/index.ts"]
     }
   },
-  "include": ["packages/*/src/**/*.ts", "test/**/*.ts"]
+  "include": ["packages/*/src/**/*.ts", "test/**/*.ts", "scripts/**/*.ts"]
 }

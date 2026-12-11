@@ -23,6 +23,15 @@ bun run packages/relay/src/main.ts
 The plugin's socket is the relay's only inbound path. A bad token is refused with close code
 `4401` and logged as `auth.rejected`; an unknown frame is refused with `4406`.
 
+<<<<<<< HEAD
+## Frames
+
+Both sides speak versioned JSON frames, append-only. The current version is `2`, which
+added an optional `preview` body to an ask option so a questionnaire's markdown travels
+inside `ask.open` instead of a frame of its own. A reader accepts versions `1` through `2`
+— an older frame is a valid subset of the newer shape — and refuses anything newer, because
+a shape it cannot know is worse guessed at than refused.
+=======
 ## Replying to a settled notice
 
 Every posted notice is written to the store under `pisig:notice:<noticeId>` together with a
@@ -44,6 +53,7 @@ user message, or nacks with `expired` (a run started again, or the session no lo
 the notice) or `not_found`. Only an `ok` ack edits the message, so the DM never claims a
 continuation that did not happen. The reply text is a user message and is never interpreted
 as a command.
+>>>>>>> origin/integration/pi-slack-signal
 
 ## Logs
 
