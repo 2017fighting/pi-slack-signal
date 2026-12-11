@@ -135,3 +135,51 @@ describe("when the terminal answers first", () => {
     expect(harness.frames.some((f) => f.frame.type === "ask.closed")).toBe(false)
   })
 })
+
+describe("when the terminal cancels first", () => {
+  test("Esc in the terminal edits the DM to Cancelled in the terminal, removes the Answer button, and logs the transition without tokens", async () => {
+    harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    const handle = harness.openQuestion({ toolCallId: "call-term-cancel-1", questions: singleQuestion })
+    await harness.waitForPosts(1)
+    const post = harness.slack.posts[0]!
+
+    handle.settleInTerminal({ cancelled: true, answers: [] })
+
+    await harness.waitForUpdates(1)
+
+    const update = harness.slack.updates[0]!
+    expect(update.channel).toBe(post.channel)
+    expect(update.ts).toBe(post.ts)
+    expect(findButtons(update.blocks)).toHaveLength(0)
+
+    const editedText = harness.updateTexts()[0]!
+    expect(editedText).toContain("Cancelled in the terminal")
+    expect(editedText).toContain("Which database driver should we use?")
+    expect(editedText).not.toContain("Answered in the terminal")
+
+    const closedFrame = harness.frames.find((f) => f.frame.type === "ask.closed")?.frame as unknown as Record<
+      string,
+      unknown
+    >
+    expect(closedFrame).toMatchObject({
+      v: 1,
+      type: "ask.closed",
+      toolCallId: "call-term-cancel-1",
+      outcome: "cancelled",
+    })
+    expect("answers" in closedFrame).toBe(false)
+
+    const stored = await harness.store.getQuestion("call-term-cancel-1")
+    expect(stored?.state).toBe("cancelled-terminal")
+
+    const extLogs = harness.extensionLog()
+    const relayLogs = harness.logLines
+    expect(extLogs.some((l) => l.event === "ask.closed" && l.outcome === "cancelled")).toBe(true)
+    expect(relayLogs.some((l) => l.event === "ask.closed" && l.outcome === "cancelled")).toBe(true)
+    expect(relayLogs.some((l) => l.event === "ask.edit" && l.state === "cancelled-terminal")).toBe(true)
+    expect(JSON.stringify([...extLogs, ...relayLogs])).not.toContain(TEST_TOKEN)
+  })
+})
