@@ -26,9 +26,10 @@ last frame acknowledged: ping
 | `revoked (unauthorized)` | the relay never accepted this token | fix `PISIG_TOKEN`; check the relay's `auth.rejected` line |
 | `not configured` | no pair anywhere | [configuration](configuration.md) |
 
-`last frame acknowledged` is how far the socket got: `hello.ok` means authenticated,
-`session` means the relay knows the session, `ping` means it is still alive. An empty value
-means the relay never answered the first frame.
+`last frame acknowledged` is the last frame the relay sent this session: `hello.ok` means
+the relay authenticated the session, `ping` means it is still alive, and `ask.answer`,
+`reply` or `revoked` mean one of those arrived. `(none)` means the relay never answered the
+first frame.
 
 ## No message arrived
 
