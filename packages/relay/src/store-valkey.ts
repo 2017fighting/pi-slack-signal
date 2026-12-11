@@ -17,6 +17,19 @@ export const NOTICE_TTL_SECONDS = 7 * 24 * 60 * 60
 export const DEDUPE_TTL_SECONDS = 60 * 60
 
 /**
+ * A client on the same server as the store, for the one test that reads keys
+ * back. Nothing in the relay itself uses it: the store is the only door.
+ */
+export function valkeyClient(options: { url: string; db?: number; lazyConnect?: boolean }): Redis {
+  return new Redis(options.url, {
+    db: options.db ?? 4,
+    lazyConnect: options.lazyConnect ?? false,
+    maxRetriesPerRequest: 1,
+    connectTimeout: 500,
+  })
+}
+
+/**
  * The store the relay process actually uses: the shared Valkey, so a restart
  * loses no decision and posts no duplicate. Every key carries the `pisig:`
  * prefix the spec assigns, so nothing here can collide with another tenant.
