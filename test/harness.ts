@@ -119,6 +119,13 @@ export interface Harness {
   close(): Promise<void>
 }
 
+export interface PausedCall {
+  /** Resolves once the relay has started the Slack API call. */
+  started: Promise<void>
+  /** Lets the in-flight Slack API call resolve. */
+  release(): void
+}
+
 export interface Slack extends SlackSurface {
   /** Every post the relay made, with the ts Slack answered with. */
   posts: Array<SlackPost & { ts: string }>
@@ -126,6 +133,8 @@ export interface Slack extends SlackSurface {
   updates: SlackUpdate[]
   modals: SlackOpenModal[]
   ephemerals: SlackEphemeral[]
+  /** Hold the next `postMessage` in flight until `release()` is called, simulating Slack HTTP latency. */
+  pauseNextPost(): PausedCall
 }
 
 export async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
@@ -351,17 +360,36 @@ function findButton(blocks: unknown): { action_id: string; value: string } | und
 }
 
 export function fakeSlack(): Slack {
+  let pendingPause: { markStarted: () => void; gate: Promise<void> } | undefined
   const slack: Slack = {
     posts: [],
     opens: [],
     updates: [],
     modals: [],
     ephemerals: [],
+    pauseNextPost() {
+      let markStarted!: () => void
+      let release!: () => void
+      const started = new Promise<void>((resolve) => {
+        markStarted = resolve
+      })
+      const gate = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      pendingPause = { markStarted, gate }
+      return { started, release }
+    },
     async openConversation({ userId }) {
       slack.opens.push(userId)
       return { channelId: `D${slack.opens.length}` }
     },
     async postMessage(input) {
+      if (pendingPause) {
+        const pause = pendingPause
+        pendingPause = undefined
+        pause.markStarted()
+        await pause.gate
+      }
       const post = { ...input, ts: `${slack.posts.length + 1}.000100` }
       slack.posts.push(post)
       return { channel: input.channel, ts: post.ts }

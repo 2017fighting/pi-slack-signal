@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { findButtons, startHarness, TEST_TOKEN, type AskPromptQuestion, type Harness } from "./harness.ts"
+import { findButtons, startHarness, TEST_TOKEN, waitUntil, type AskPromptQuestion, type Harness } from "./harness.ts"
 
 let harness: Harness | undefined
 
@@ -235,5 +235,72 @@ describe("when tool_result never arrives", () => {
     await Bun.sleep(50)
     expect(harness.frames.filter((f) => f.frame.type === "ask.closed")).toHaveLength(1)
     expect(harness.slack.updates).toHaveLength(1)
+  })
+})
+
+describe("post/answer race", () => {
+  test("a message posted while the terminal answer lands is still edited with the answer and leaves no orphan pending card", async () => {
+    harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    const pausedPost = harness.slack.pauseNextPost()
+    const handle = harness.openQuestion({ toolCallId: "call-post-race-1", questions: singleQuestion })
+
+    // Wait until the relay has started `slack.postMessage` (HTTP in flight).
+    await pausedPost.started
+
+    // Terminal answers while `postMessage` is still in flight.
+    handle.settleInTerminal({
+      cancelled: false,
+      answers: [{ questionIndex: 0, kind: "option", answer: "node-postgres" }],
+    })
+
+    // Confirm `ask.closed` has already reached the relay before `postMessage` resolves.
+    await waitUntil(() => harness.frames.some((f) => f.frame.type === "ask.closed"), "ask.closed frame")
+    await Bun.sleep(20)
+
+    // Now Slack finishes posting the message.
+    pausedPost.release()
+
+    await harness.waitForPosts(1)
+    await harness.waitForUpdates(1)
+
+    const post = harness.slack.posts[0]!
+    const update = harness.slack.updates[0]!
+    expect(update.channel).toBe(post.channel)
+    expect(update.ts).toBe(post.ts)
+    expect(findButtons(update.blocks)).toHaveLength(0)
+
+    const editedText = harness.updateTexts()[0]!
+    expect(editedText).toContain("Answered in the terminal")
+    expect(editedText).toContain("node-postgres")
+
+    const stored = await harness.store.getQuestion("call-post-race-1")
+    expect(stored?.state).toBe("answered-terminal")
+  })
+
+  test("a message posted while a terminal cancel lands is still edited to Cancelled in the terminal", async () => {
+    harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    const pausedPost = harness.slack.pauseNextPost()
+    const handle = harness.openQuestion({ toolCallId: "call-post-race-cancel", questions: singleQuestion })
+    await pausedPost.started
+
+    handle.settleInTerminal({ cancelled: true, answers: [] })
+    await waitUntil(() => harness.frames.some((f) => f.frame.type === "ask.closed"), "ask.closed frame")
+    await Bun.sleep(20)
+
+    pausedPost.release()
+
+    await harness.waitForPosts(1)
+    await harness.waitForUpdates(1)
+
+    const update = harness.slack.updates[0]!
+    expect(findButtons(update.blocks)).toHaveLength(0)
+    expect(harness.updateTexts()[0]).toContain("Cancelled in the terminal")
+    expect((await harness.store.getQuestion("call-post-race-cancel"))?.state).toBe("cancelled-terminal")
   })
 })
