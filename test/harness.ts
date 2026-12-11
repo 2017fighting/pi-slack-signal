@@ -23,6 +23,21 @@ export interface HarnessOptions {
   staleAfterMs?: number
 }
 
+export interface AskPromptQuestion {
+  question: string
+  header: string
+  multiSelect: boolean
+  options: Array<{ label: string; description: string; hasPreview: boolean }>
+}
+
+export interface OpenQuestionHandle {
+  toolCallId: string
+  /** Close the questionnaire from the terminal side (answered or cancelled). */
+  closeFromTerminal(): void
+  /** The accepted external answer payload, if an external answer won the gate. */
+  readonly externalAnswer: Record<string, unknown> | undefined
+}
+
 /**
  * The DM-boundary harness the spec's Testing Decisions name: the real extension
  * and the real relay in one process, a fake pi host driving events in, a fake
@@ -34,6 +49,8 @@ export interface Harness {
   relay: Relay
   logLines: LogLine[]
   frames: Array<{ direction: "in" | "out"; frame: { v: number; type: string } }>
+  /** Every raw payload emitted onto pi's bus on `rpiv:ask-user:answer`. */
+  emittedAnswers: Array<Record<string, unknown>>
   logFile: string
   sessionId: string
   shortSessionId: string
@@ -43,6 +60,8 @@ export interface Harness {
   startSession(mode?: string): void
   /** Fire `agent_settled` for the current run. */
   settle(options?: { aborted?: boolean; text?: string }): Promise<void>
+  /** Open a questionnaire on the bus the way `ask_user_question` does in `pi-switch`. */
+  openQuestion(input: { toolCallId: string; questions: AskPromptQuestion[] }): OpenQuestionHandle
   waitForConnect(): Promise<void>
   /** Cut every live plugin socket, the way a dropped connection would. */
   dropConnections(): void
@@ -106,6 +125,7 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
     relay,
     logLines,
     frames,
+    emittedAnswers: host.emittedAnswers,
     logFile,
     sessionId,
     shortSessionId: sessionId.slice(0, 8),
@@ -116,6 +136,7 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
       host.setLastAssistantText(text)
       await host.settled(aborted)
     },
+    openQuestion: (input) => host.openQuestion(input),
     waitForConnect: () => waitUntil(() => frames.some((f) => f.frame.type === "session"), "the session frame"),
     dropConnections: () => relay.dropConnections(),
     waitForPosts: (count) => waitUntil(() => slack.posts.length >= count, `${count} Slack post(s)`),
@@ -182,16 +203,135 @@ export function fakeSlack(): Slack {
 
 interface FakePiHost {
   pi: ExtensionAPI
+  emittedAnswers: Array<Record<string, unknown>>
   startSession(mode: string): void
   settled(aborted: boolean): Promise<void>
   setLastAssistantText(text: string): void
+  openQuestion(input: { toolCallId: string; questions: AskPromptQuestion[] }): OpenQuestionHandle
 }
 
 /** A pi that is only what this extension touches: its events, its ctx, its session. */
 function fakePiHost(input: { cwd: string; sessionId: string }): FakePiHost {
   const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>()
+  const busListeners = new Map<string, Set<(data: unknown) => void>>()
+  const emittedAnswers: Array<Record<string, unknown>> = []
   let lastAssistantText = ""
   let mode = "tui"
+
+  const bus = {
+    emit(channel: string, data: unknown): void {
+      if (channel === "rpiv:ask-user:answer" && data && typeof data === "object") {
+        emittedAnswers.push(data as Record<string, unknown>)
+      }
+      for (const listener of [...(busListeners.get(channel) ?? [])]) {
+        listener(data)
+      }
+    },
+    on(channel: string, listener: (data: unknown) => void): () => void {
+      let set = busListeners.get(channel)
+      if (!set) {
+        set = new Set()
+        busListeners.set(channel, set)
+      }
+      set.add(listener)
+      return () => {
+        set.delete(listener)
+      }
+    },
+  }
+
+  // Faithful answer-channel gate mirroring pi-switch/packages/ask-user-question/answer-channel.ts
+  // and tool/external-answer.ts so tests exercise the real bus contract.
+  interface GateEntry {
+    toolCallId: string
+    questions: AskPromptQuestion[]
+    host: "tui" | "rpc"
+    settled: boolean
+    externalAnswer?: Record<string, unknown>
+  }
+  const openQuestions = new Map<string, GateEntry>()
+
+  bus.on("rpiv:ask-user:answer", (data: unknown) => {
+    const payload = data && typeof data === "object" && !Array.isArray(data) ? (data as Record<string, unknown>) : null
+    const requestId = typeof payload?.requestId === "string" ? payload.requestId : undefined
+    const toolCallId = typeof payload?.toolCallId === "string" ? payload.toolCallId : undefined
+    const reply = (code?: string, reason?: string) => {
+      bus.emit("rpiv:ask-user:answer-result", {
+        ok: code === undefined,
+        ...(code ? { code, reason } : {}),
+        ...(requestId !== undefined ? { requestId } : {}),
+        ...(toolCallId !== undefined ? { toolCallId } : {}),
+      })
+    }
+
+    if (!payload) return reply("invalid_payload", "payload must be an object")
+    if (payload.requestId !== undefined && requestId === undefined) {
+      return reply("invalid_payload", "requestId must be a string")
+    }
+    if (toolCallId === undefined) return reply("invalid_payload", "toolCallId must be a string")
+
+    const target = openQuestions.get(toolCallId)
+    if (!target || target.settled) return reply("not_found", `no open questionnaire for tool call ${toolCallId}`)
+    if (target.host === "rpc") return reply("unsupported_host", "this host shows the questions in its own dialogs")
+
+    const answers = payload.answers
+    if (!Array.isArray(answers)) return reply("invalid_payload", "answers must be an array")
+    const byQuestion = new Map<number, Record<string, unknown>>()
+    for (const entry of answers) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        return reply("invalid_payload", "each answer must be an object")
+      }
+      const record = entry as Record<string, unknown>
+      const idx = record.questionIndex
+      if (typeof idx !== "number" || !Number.isInteger(idx)) {
+        return reply("invalid_payload", "questionIndex must be an integer")
+      }
+      if (idx < 0 || idx >= target.questions.length) {
+        return reply("invalid_answer", `questionIndex ${idx} out of range`)
+      }
+      if (byQuestion.has(idx)) return reply("invalid_answer", `question ${idx} answered twice`)
+      byQuestion.set(idx, record)
+    }
+    for (let i = 0; i < target.questions.length; i += 1) {
+      const q = target.questions[i]!
+      const entry = byQuestion.get(i)
+      if (!entry) return reply("invalid_answer", `no answer for question ${i}`)
+      const { optionIndexes, text } = entry
+      if (optionIndexes !== undefined && (!Array.isArray(optionIndexes) || !optionIndexes.every(Number.isInteger))) {
+        return reply("invalid_payload", `question ${i}: optionIndexes must be an array of integers`)
+      }
+      if (text !== undefined && typeof text !== "string") {
+        return reply("invalid_payload", `question ${i}: text must be a string`)
+      }
+      const picked = (optionIndexes ?? []) as number[]
+      if (picked.some((n) => n < 0 || n >= q.options.length)) {
+        return reply("invalid_answer", `question ${i}: option index out of range`)
+      }
+      if (new Set(picked).size !== picked.length) {
+        return reply("invalid_answer", `question ${i}: option index repeated`)
+      }
+      if (text !== undefined && text.trim().length === 0) {
+        return reply("invalid_answer", `question ${i}: text is blank`)
+      }
+      if (picked.length === 0 && text === undefined) {
+        return reply("invalid_answer", `question ${i}: needs optionIndexes or text`)
+      }
+      if (!q.multiSelect) {
+        if (picked.length > 0 && text !== undefined) {
+          return reply("invalid_answer", `question ${i}: single-select takes optionIndexes or text, not both`)
+        }
+        if (picked.length > 1) {
+          return reply("invalid_answer", `question ${i}: single-select takes one option`)
+        }
+      }
+    }
+
+    target.settled = true
+    target.externalAnswer = payload
+    openQuestions.delete(toolCallId)
+    reply()
+    bus.emit("rpiv:ask-user:blocked", { active: false, toolCallId })
+  })
 
   const entries = (): unknown[] => [
     { type: "message", id: "u1", parentId: null, timestamp: "2026-01-01T00:00:00.000Z", message: { role: "user", content: [{ type: "text", text: "go" }] } },
@@ -247,7 +387,7 @@ function fakePiHost(input: { cwd: string; sessionId: string }): FakePiHost {
       handlers.set(event, list)
       return () => {}
     },
-    events: { emit() {}, on: () => () => {} },
+    events: bus,
     sendUserMessage() {},
     registerCommand() {},
     registerTool() {},
@@ -260,6 +400,7 @@ function fakePiHost(input: { cwd: string; sessionId: string }): FakePiHost {
 
   return {
     pi,
+    emittedAnswers,
     setLastAssistantText: (text) => {
       lastAssistantText = text
     },
@@ -268,5 +409,28 @@ function fakePiHost(input: { cwd: string; sessionId: string }): FakePiHost {
       void dispatch("session_start", { type: "session_start", reason: "startup" })
     },
     settled: (aborted) => dispatch("agent_settled", { type: "agent_settled", aborted }),
+    openQuestion: ({ toolCallId, questions }) => {
+      const entry: GateEntry = {
+        toolCallId,
+        questions,
+        host: mode === "rpc" ? "rpc" : "tui",
+        settled: false,
+      }
+      openQuestions.set(toolCallId, entry)
+      bus.emit("rpiv:ask-user:prompt", { toolCallId, questions })
+      bus.emit("rpiv:ask-user:blocked", { active: true, toolCallId })
+      return {
+        toolCallId,
+        closeFromTerminal() {
+          if (entry.settled) return
+          entry.settled = true
+          openQuestions.delete(toolCallId)
+          bus.emit("rpiv:ask-user:blocked", { active: false, toolCallId })
+        },
+        get externalAnswer() {
+          return entry.externalAnswer
+        },
+      }
+    },
   }
 }
