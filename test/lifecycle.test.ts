@@ -521,6 +521,44 @@ describe("two pi processes on one machine", () => {
   })
 })
 
+describe("the Slack message timestamp in the log", () => {
+  test("is kept under messageTs, distinct from the line's own ISO ts", async () => {
+    harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    await harness.settle({ text: "a notice the log must locate" })
+    await harness.waitForPosts(1)
+    harness.openQuestion({ toolCallId: "call-log-ts", questions: singleQuestion })
+    await harness.waitForPosts(2)
+    await harness.clickAnswer(1)
+    await harness.submitModal({ optionIndex: 0 })
+    await harness.waitForUpdates(1)
+
+    const h = harness!
+    const notice = h.slack.posts[0]!
+    const question = h.slack.posts[1]!
+    const postLine = h.logLines.find((line) => line.event === "post")!
+    const askLine = h.logLines.find((line) => line.event === "ask.post")!
+    const editLine = h.logLines.find((line) => line.event === "ask.edit")!
+
+    expect(postLine).toMatchObject({ channel: notice.channel, messageTs: notice.ts })
+    expect(askLine).toMatchObject({ toolCallId: "call-log-ts", channel: question.channel, messageTs: question.ts })
+    expect(editLine).toMatchObject({
+      toolCallId: "call-log-ts",
+      channel: question.channel,
+      messageTs: question.ts,
+      state: "answered-slack",
+    })
+
+    for (const line of [postLine, askLine, editLine]) {
+      expect(line.ts).not.toBe(line.messageTs)
+      expect(Number.isNaN(Date.parse(line.ts))).toBe(false)
+      expect(Number(line.messageTs as string)).toBeGreaterThan(0)
+    }
+  })
+})
+
 describe("the transitions this ticket owns, in the log", () => {
   test("expire, retry and dedupe-hit each write one structured line and no line carries a token", async () => {
     harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" }, retry: { attempts: 2, baseBackoffMs: 5, maxBackoffMs: 5 } })
