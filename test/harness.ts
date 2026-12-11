@@ -75,6 +75,12 @@ export interface AckResult {
   elapsedMs: number
 }
 
+/** One user message the extension injected, with the options it used. */
+export interface InjectedUserMessage {
+  content: string
+  options: Record<string, unknown> | undefined
+}
+
 /**
  * The DM-boundary harness the spec's Testing Decisions name: the real extension
  * and the real relay in one process, a fake pi host driving events in, a fake
@@ -97,6 +103,20 @@ export interface Harness {
   startSession(mode?: string): void
   /** Fire `agent_settled` for the current run. */
   settle(options?: { aborted?: boolean; text?: string }): Promise<void>
+  /** Fire `agent_start`: another run began after the notice was posted. */
+  startRun(): void
+  /** Fire `session_shutdown`: the pi session is over. */
+  endSession(): void
+  /** Every user message the extension injected through `sendUserMessage`. */
+  userMessages: InjectedUserMessage[]
+  /**
+   * Reply in the thread of a posted DM message, the way a Slack `message` event
+   * arrives: the reply's `thread_ts` is the message's own `ts`.
+   */
+  replyToMessage(
+    text: string,
+    options?: { postIndex?: number; userId?: string },
+  ): Promise<void>
   /** Open a questionnaire on the bus the way `ask_user_question` does in `pi-switch`. */
   openQuestion(input: { toolCallId: string; questions: AskPromptQuestion[] }): OpenQuestionHandle
   /** Click the Answer button on a posted DM message (reads action_id/value from the rendered button). */
@@ -206,6 +226,7 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
     logLines,
     frames,
     emittedAnswers: host.emittedAnswers,
+    userMessages: host.userMessages,
     logFile,
     sessionId,
     shortSessionId: sessionId.slice(0, 8),
@@ -215,6 +236,19 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
     settle: async ({ aborted = false, text = "" } = {}) => {
       host.setLastAssistantText(text)
       await host.settled(aborted)
+    },
+    startRun: () => host.startRun(),
+    endSession: () => host.endSession(),
+    replyToMessage: async (text, opts = {}) => {
+      const post = slack.posts[opts.postIndex ?? 0]
+      if (!post) throw new Error(`no Slack post at index ${opts.postIndex ?? 0}`)
+      await relay.handleMessageEvent({
+        channel: post.channel,
+        ts: `${post.ts}.000100`,
+        threadTs: post.ts,
+        userId: opts.userId ?? TEST_USER,
+        text,
+      })
     },
     openQuestion: (input) => host.openQuestion(input),
     clickAnswer: async (postIndex = 0, opts = {}) => {
@@ -411,7 +445,10 @@ export function fakeSlack(): Slack {
 interface FakePiHost {
   pi: ExtensionAPI
   emittedAnswers: Array<Record<string, unknown>>
+  userMessages: InjectedUserMessage[]
   startSession(mode: string): void
+  startRun(): void
+  endSession(): void
   settled(aborted: boolean): Promise<void>
   setLastAssistantText(text: string): void
   openQuestion(input: { toolCallId: string; questions: AskPromptQuestion[] }): OpenQuestionHandle
@@ -422,6 +459,7 @@ function fakePiHost(input: { cwd: string; sessionId: string }): FakePiHost {
   const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>()
   const busListeners = new Map<string, Set<(data: unknown) => void>>()
   const emittedAnswers: Array<Record<string, unknown>> = []
+  const userMessages: InjectedUserMessage[] = []
   let lastAssistantText = ""
   let mode = "tui"
 
@@ -623,7 +661,9 @@ function fakePiHost(input: { cwd: string; sessionId: string }): FakePiHost {
       return () => {}
     },
     events: bus,
-    sendUserMessage() {},
+    sendUserMessage(content: unknown, options?: Record<string, unknown>) {
+      userMessages.push({ content: typeof content === "string" ? content : String(content), options })
+    },
     registerCommand() {},
     registerTool() {},
     getSessionName: () => undefined,
@@ -636,8 +676,15 @@ function fakePiHost(input: { cwd: string; sessionId: string }): FakePiHost {
   return {
     pi,
     emittedAnswers,
+    userMessages,
     setLastAssistantText: (text) => {
       lastAssistantText = text
+    },
+    startRun: () => {
+      void dispatch("agent_start", { type: "agent_start" })
+    },
+    endSession: () => {
+      void dispatch("session_shutdown", { type: "session_shutdown", reason: "quit" })
     },
     startSession: (nextMode) => {
       mode = nextMode
