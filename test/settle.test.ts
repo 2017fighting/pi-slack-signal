@@ -97,3 +97,32 @@ describe("a run that settles", () => {
     expect(harness.slack.posts.map((p) => p.channel)).toEqual(["D1", "D1"])
   })
 })
+
+describe("how the final text is cut", () => {
+  test("stops at a word boundary rather than mid-word", async () => {
+    // 23 lands inside "here", so a naive slice leaves a dangling "her".
+    harness = await startHarness({ env: { PISIG_NOTICE_CHARS: "23" } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    await harness.settle({ text: "the run finished and here is a long tail that must be cut" })
+    await harness.waitForPosts(1)
+
+    const body = (harness.slack.posts[0]!.blocks as Array<{ text?: { text?: string } }>)[1]?.text?.text
+    expect(body).toBe("the run finished and")
+  })
+
+  test("keeps a single unbroken token that is longer than the cap", async () => {
+    harness = await startHarness({ env: { PISIG_NOTICE_CHARS: "10" } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    await harness.settle({ text: "https://example.com/a/very/long/path" })
+    await harness.waitForPosts(1)
+
+    // Cutting at a word boundary must not throw the whole answer away.
+    const posted = harness.postTexts()[0]!
+    expect(posted).toContain("https://e")
+    expect(posted.toLowerCase()).toContain("truncated")
+  })
+})
