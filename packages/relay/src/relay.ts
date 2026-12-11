@@ -7,6 +7,7 @@ import {
   FRAME_VERSION,
   type AskAnswerEntry,
   type AskAnswerFrame,
+  type AskClosedFrame,
   type AskOpenFrame,
   type AskVerdictFrame,
   type HelloOkFrame,
@@ -32,6 +33,8 @@ import {
   questionBlocks,
   questionModal,
   questionText,
+  terminalAnsweredBlocks,
+  terminalAnsweredText,
 } from "./slack.ts"
 import type { Presence, Store } from "./store.ts"
 
@@ -452,6 +455,44 @@ export function createRelay(options: RelayOptions): Relay {
     log("ask.ephemeral", { toolCallId: record.toolCallId, channel: record.channel, reason: frame.code ?? "refused" })
   }
 
+  async function handleAskClosed(frame: AskClosedFrame): Promise<void> {
+    log("ask.closed", {
+      instanceId: frame.instanceId,
+      toolCallId: frame.toolCallId,
+      outcome: frame.outcome,
+    })
+
+    const record = await store.getQuestion(frame.toolCallId)
+    if (!record) return
+
+    const shortSessionId = record.sessionId.slice(0, 8)
+    await store.putQuestion({ ...record, state: "answered-terminal", updatedAt: now() })
+    await slack.updateMessage({
+      channel: record.channel,
+      ts: record.ts,
+      text: terminalAnsweredText({
+        machine: record.machine,
+        shortSessionId,
+        questions: record.questions,
+        answers: frame.answers,
+      }),
+      blocks: terminalAnsweredBlocks({
+        machine: record.machine,
+        cwd: record.cwd,
+        shortSessionId,
+        questions: record.questions,
+        answers: frame.answers,
+      }),
+    })
+    log("ask.edit", {
+      instanceId: record.instanceId,
+      toolCallId: record.toolCallId,
+      channel: record.channel,
+      ts: record.ts,
+      state: "answered-terminal",
+    })
+  }
+
   const server = Bun.serve<SocketData>({
     hostname: options.hostname ?? "127.0.0.1",
     port: options.port ?? 0,
@@ -509,6 +550,9 @@ export function createRelay(options: RelayOptions): Relay {
         return
       case "ask.verdict":
         await handleAskVerdict(frame)
+        return
+      case "ask.closed":
+        await handleAskClosed(frame)
         return
       case "settled":
         await handleSettled(frame)

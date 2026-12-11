@@ -3,6 +3,8 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import {
   FRAME_VERSION,
   decodeRelayFrame,
+  type AskClosedAnswer,
+  type AskClosedFrame,
   type AskOpenFrame,
   type AskQuestion,
   type AskVerdictCode,
@@ -337,9 +339,43 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
         })
         return
       }
-      pendingAsks.delete(payload.toolCallId)
+      // Once mirrored to Slack, wait for `tool_result` so the edit carries the answers.
     }),
   )
+
+  pi.on("tool_result", (event) => {
+    const entry = pendingAsks.get(event.toolCallId)
+    if (!entry) return
+    if (entry.timer) {
+      clearTimeout(entry.timer)
+      entry.timer = undefined
+      pendingAsks.delete(event.toolCallId)
+      logger.info("ask.cancelled", {
+        instanceId,
+        sessionId,
+        toolCallId: event.toolCallId,
+        reason: "closed_before_delay",
+      })
+      return
+    }
+    if (!entry.posted) {
+      pendingAsks.delete(event.toolCallId)
+      return
+    }
+    pendingAsks.delete(event.toolCallId)
+    const answers = readClosedAnswers(event.details)
+    const frame: AskClosedFrame = {
+      v: FRAME_VERSION,
+      type: "ask.closed",
+      instanceId,
+      toolCallId: event.toolCallId,
+      outcome: "answered",
+      ...(answers ? { answers } : {}),
+      closedAt: now(),
+    }
+    send(frame)
+    logger.info("ask.closed", { instanceId, sessionId, toolCallId: event.toolCallId, outcome: frame.outcome })
+  })
 
   unsubscribers.push(
     pi.events.on(ASK_USER_ANSWER_RESULT_EVENT, (data: unknown) => {
@@ -371,6 +407,11 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
         ...(code ? { code } : {}),
         ...(typeof payload.reason === "string" ? { reason: payload.reason } : {}),
       }
+      if (verdict.ok) {
+        const entry = pendingAsks.get(toolCallId)
+        if (entry?.timer) clearTimeout(entry.timer)
+        pendingAsks.delete(toolCallId)
+      }
       send(verdict)
       logger.info("ask.verdict", {
         instanceId,
@@ -384,6 +425,33 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
   )
 
   return controller
+}
+
+function readClosedAnswers(details: unknown): AskClosedAnswer[] | undefined {
+  if (!details || typeof details !== "object") return undefined
+  const record = details as { answers?: unknown }
+  if (!Array.isArray(record.answers)) return undefined
+  const out: AskClosedAnswer[] = []
+  for (const raw of record.answers) {
+    if (!raw || typeof raw !== "object") continue
+    const item = raw as { questionIndex?: unknown; selected?: unknown; answer?: unknown; notes?: unknown }
+    if (typeof item.questionIndex !== "number" || !Number.isInteger(item.questionIndex) || item.questionIndex < 0) {
+      continue
+    }
+    const selected =
+      Array.isArray(item.selected) && item.selected.every((s): s is string => typeof s === "string")
+        ? item.selected
+        : undefined
+    const answer = typeof item.answer === "string" || item.answer === null ? item.answer : undefined
+    const notes = typeof item.notes === "string" ? item.notes : undefined
+    out.push({
+      questionIndex: item.questionIndex,
+      ...(selected !== undefined ? { selected } : {}),
+      ...(answer !== undefined ? { answer } : {}),
+      ...(notes !== undefined ? { notes } : {}),
+    })
+  }
+  return out
 }
 
 function readPromptPayload(data: unknown): { toolCallId: string; questions: AskQuestion[] } | undefined {

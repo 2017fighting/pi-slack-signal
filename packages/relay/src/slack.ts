@@ -1,4 +1,4 @@
-import type { AskAnswerEntry, AskQuestion } from "@pi-slack-signal/protocol"
+import type { AskAnswerEntry, AskClosedAnswer, AskQuestion } from "@pi-slack-signal/protocol"
 
 /**
  * The Slack surface the relay owns. This interface is the seam tests swap a
@@ -344,6 +344,59 @@ export function answeredQuestionText(input: {
     return `${q.question}: ${formatChosenAnswer(q, entry)}`
   })
   return `Answered in Slack · ${input.machine} · ${input.shortSessionId}\n${lines.join("\n")}`
+}
+
+/** Settled question DM blocks after an answer in the terminal (no button). */
+export function terminalAnsweredBlocks(input: {
+  machine: string
+  cwd: string
+  shortSessionId: string
+  questions: AskQuestion[]
+  answers?: AskClosedAnswer[]
+}): unknown[] {
+  const blocks: unknown[] = [
+    {
+      type: "section",
+      text: {
+        type: "mrkdwn",
+        text: `*Answered in the terminal* · \`${input.machine}\` · \`${input.cwd}\` · \`${input.shortSessionId}\``,
+      },
+    },
+  ]
+
+  for (const q of input.questions) {
+    const entry = input.answers?.find((a) => a.questionIndex === q.index)
+    const rendered = entry ? formatTerminalAnswer(entry) : undefined
+    blocks.push({
+      type: "section",
+      text: { type: "mrkdwn", text: clamp(rendered ? `*${q.question}*\n${rendered}` : `*${q.question}*`) },
+    })
+  }
+
+  return blocks
+}
+
+export function terminalAnsweredText(input: {
+  machine: string
+  shortSessionId: string
+  questions: AskQuestion[]
+  answers?: AskClosedAnswer[]
+}): string {
+  const lines = input.questions.map((q) => {
+    const entry = input.answers?.find((a) => a.questionIndex === q.index)
+    const rendered = entry ? formatTerminalAnswer(entry) : undefined
+    return rendered ? `${q.question}: ${rendered}` : q.question
+  })
+  return `Answered in the terminal · ${input.machine} · ${input.shortSessionId}\n${lines.join("\n")}`
+}
+
+function formatTerminalAnswer(entry: AskClosedAnswer): string {
+  const parts: string[] = []
+  if (entry.selected && entry.selected.length > 0) parts.push(entry.selected.join(", "))
+  if (typeof entry.answer === "string" && entry.answer.trim().length > 0) parts.push(entry.answer.trim())
+  const base = parts.join(" / ") || "(unanswered)"
+  const notes = entry.notes?.trim()
+  return notes ? `${base} (${notes})` : base
 }
 
 /** Settled question DM blocks after a `not_found` refusal (no button). */
