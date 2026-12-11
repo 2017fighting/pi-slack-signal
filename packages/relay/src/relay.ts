@@ -410,33 +410,35 @@ export function createRelay(options: RelayOptions): Relay {
 
     const userId = pending?.userId ?? options.allowedUserId
     if (frame.code === "not_found") {
-      await store.putQuestion({ ...record, state: "answered-terminal", updatedAt: now() })
-      await slack.updateMessage({
-        channel: record.channel,
-        ts: record.ts,
-        text: alreadyAnsweredText({
-          machine: record.machine,
-          shortSessionId,
-          questions: record.questions,
-        }),
-        blocks: alreadyAnsweredBlocks({
-          machine: record.machine,
-          cwd: record.cwd,
-          shortSessionId,
-          questions: record.questions,
-        }),
-      })
-      log("ask.edit", {
-        instanceId: record.instanceId,
-        toolCallId: record.toolCallId,
-        channel: record.channel,
-        ts: record.ts,
-        state: "already-answered",
-      })
+      if (record.state === "pending") {
+        await store.putQuestion({ ...record, state: "answered-terminal", updatedAt: now() })
+        await slack.updateMessage({
+          channel: record.channel,
+          ts: record.ts,
+          text: alreadyAnsweredText({
+            machine: record.machine,
+            shortSessionId,
+            questions: record.questions,
+          }),
+          blocks: alreadyAnsweredBlocks({
+            machine: record.machine,
+            cwd: record.cwd,
+            shortSessionId,
+            questions: record.questions,
+          }),
+        })
+        log("ask.edit", {
+          instanceId: record.instanceId,
+          toolCallId: record.toolCallId,
+          channel: record.channel,
+          ts: record.ts,
+          state: "already-answered",
+        })
+      }
       await slack.postEphemeral({
         channel: record.channel,
         user: userId,
-        text: "This question was already answered in the terminal. Nothing was changed.",
+        text: "This question was already answered. Nothing was changed.",
       })
       log("ask.ephemeral", { toolCallId: record.toolCallId, channel: record.channel, reason: "not_found" })
       return
