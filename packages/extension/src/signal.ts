@@ -5,6 +5,8 @@ import {
   decodeRelayFrame,
   type AskOpenFrame,
   type AskQuestion,
+  type AskVerdictCode,
+  type AskVerdictFrame,
   type HelloFrame,
   type PongFrame,
   type SettledFrame,
@@ -26,6 +28,9 @@ import {
 
 const ASK_USER_PROMPT_EVENT = "rpiv:ask-user:prompt"
 const ASK_USER_BLOCKED_EVENT = "rpiv:ask-user:blocked"
+const ASK_USER_ANSWER_EVENT = "rpiv:ask-user:answer"
+const ASK_USER_ANSWER_RESULT_EVENT = "rpiv:ask-user:answer-result"
+const VERDICT_CODES = new Set<AskVerdictCode>(["not_found", "invalid_payload", "invalid_answer", "unsupported_host"])
 
 /** One questionnaire waiting for its delay timer or already mirrored to the relay. */
 interface PendingAsk {
@@ -86,6 +91,7 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
   /** The session's own facts, captured once: a reconnect reuses them. */
   let current: SessionFacts | undefined
   const pendingAsks = new Map<string, PendingAsk>()
+  const inFlightRequests = new Map<string, string>()
   const unsubscribers: Array<() => void> = []
 
   const clearPendingTimers = (): void => {
@@ -94,6 +100,7 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
       ask.timer = undefined
     }
     pendingAsks.clear()
+    inFlightRequests.clear()
   }
 
   const controller: SignalController = {
@@ -189,6 +196,22 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
       if (frame.type === "ping") {
         const pong: PongFrame = { v: FRAME_VERSION, type: "pong", at: now() }
         send(pong)
+        return
+      }
+      if (frame.type === "ask.answer") {
+        inFlightRequests.set(frame.requestId, frame.toolCallId)
+        logger.info("ask.answer", {
+          instanceId,
+          sessionId,
+          toolCallId: frame.toolCallId,
+          requestId: frame.requestId,
+        })
+        pi.events.emit(ASK_USER_ANSWER_EVENT, {
+          toolCallId: frame.toolCallId,
+          requestId: frame.requestId,
+          answers: frame.answers,
+          ...(frame.globalNote !== undefined ? { globalNote: frame.globalNote } : {}),
+        })
       }
     })
 
@@ -315,6 +338,48 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
         return
       }
       pendingAsks.delete(payload.toolCallId)
+    }),
+  )
+
+  unsubscribers.push(
+    pi.events.on(ASK_USER_ANSWER_RESULT_EVENT, (data: unknown) => {
+      if (!data || typeof data !== "object") return
+      const payload = data as {
+        ok?: unknown
+        code?: unknown
+        reason?: unknown
+        requestId?: unknown
+        toolCallId?: unknown
+      }
+      if (typeof payload.requestId !== "string") return
+      const expectedToolCallId = inFlightRequests.get(payload.requestId)
+      if (!expectedToolCallId) return
+      inFlightRequests.delete(payload.requestId)
+
+      const toolCallId = typeof payload.toolCallId === "string" ? payload.toolCallId : expectedToolCallId
+      const code =
+        typeof payload.code === "string" && VERDICT_CODES.has(payload.code as AskVerdictCode)
+          ? (payload.code as AskVerdictCode)
+          : undefined
+      const verdict: AskVerdictFrame = {
+        v: FRAME_VERSION,
+        type: "ask.verdict",
+        instanceId,
+        toolCallId,
+        requestId: payload.requestId,
+        ok: payload.ok === true,
+        ...(code ? { code } : {}),
+        ...(typeof payload.reason === "string" ? { reason: payload.reason } : {}),
+      }
+      send(verdict)
+      logger.info("ask.verdict", {
+        instanceId,
+        sessionId,
+        toolCallId,
+        requestId: payload.requestId,
+        ok: verdict.ok,
+        ...(code ? { code } : {}),
+      })
     }),
   )
 

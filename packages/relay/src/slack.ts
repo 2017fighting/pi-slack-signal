@@ -1,4 +1,4 @@
-import type { AskQuestion } from "@pi-slack-signal/protocol"
+import type { AskAnswerEntry, AskQuestion } from "@pi-slack-signal/protocol"
 
 /**
  * The Slack surface the relay owns. This interface is the seam tests swap a
@@ -265,6 +265,98 @@ export function questionModal(input: { toolCallId: string; questions: AskQuestio
     close: { type: "plain_text", text: "Cancel" },
     blocks,
   }
+}
+
+/**
+ * Extract upstream `rpiv:ask-user:answer` entries from Slack modal `state.values`.
+ * For single-select, non-blank custom text takes precedence over a radio choice
+ * and omits `optionIndexes`; a radio choice with blank text omits `text`.
+ */
+export function extractModalAnswers(
+  questions: AskQuestion[],
+  values: Record<string, Record<string, SlackInputValue>>,
+): { ok: true; answers: AskAnswerEntry[] } | { ok: false; errors: Record<string, string> } {
+  const answers: AskAnswerEntry[] = []
+  const errors: Record<string, string> = {}
+
+  for (const q of questions) {
+    const choiceBlock = questionChoiceBlockId(q.index)
+    const textBlock = questionTextBlockId(q.index)
+    const choiceState = values[choiceBlock]?.[CHOICE_ACTION_ID]
+    const textState = values[textBlock]?.[TEXT_ACTION_ID]
+
+    const rawText = typeof textState?.value === "string" ? textState.value.trim() : ""
+    const rawChoice = choiceState?.selected_option?.value
+    const parsedChoice = rawChoice !== undefined ? Number.parseInt(rawChoice, 10) : Number.NaN
+    const validChoice = Number.isInteger(parsedChoice) && parsedChoice >= 0 && parsedChoice < q.options.length
+
+    if (rawText.length > 0) {
+      answers.push({ questionIndex: q.index, text: rawText })
+    } else if (validChoice) {
+      answers.push({ questionIndex: q.index, optionIndexes: [parsedChoice] })
+    } else {
+      errors[choiceBlock] = "Choose an option or write an answer."
+    }
+  }
+
+  if (Object.keys(errors).length > 0) return { ok: false, errors }
+  return { ok: true, answers }
+}
+
+/** Settled question DM blocks after an accepted Slack submission (no button). */
+export function answeredQuestionBlocks(input: {
+  machine: string
+  cwd: string
+  shortSessionId: string
+  questions: AskQuestion[]
+  answers: AskAnswerEntry[]
+}): unknown[] {
+  const blocks: unknown[] = [
+    {
+      type: "section",
+      text: {
+        type: "mrkdwn",
+        text: `*Answered in Slack* · \`${input.machine}\` · \`${input.cwd}\` · \`${input.shortSessionId}\``,
+      },
+    },
+  ]
+
+  for (const q of input.questions) {
+    const entry = input.answers.find((a) => a.questionIndex === q.index)
+    const rendered = formatChosenAnswer(q, entry)
+    blocks.push({
+      type: "section",
+      text: { type: "mrkdwn", text: clamp(`*${q.question}*\n${rendered}`) },
+    })
+  }
+
+  return blocks
+}
+
+export function answeredQuestionText(input: {
+  machine: string
+  shortSessionId: string
+  questions: AskQuestion[]
+  answers: AskAnswerEntry[]
+}): string {
+  const lines = input.questions.map((q) => {
+    const entry = input.answers.find((a) => a.questionIndex === q.index)
+    return `${q.question}: ${formatChosenAnswer(q, entry)}`
+  })
+  return `Answered in Slack · ${input.machine} · ${input.shortSessionId}\n${lines.join("\n")}`
+}
+
+function formatChosenAnswer(q: AskQuestion, entry: AskAnswerEntry | undefined): string {
+  if (!entry) return "(unanswered)"
+  const parts: string[] = []
+  if (entry.optionIndexes && entry.optionIndexes.length > 0) {
+    const labels = entry.optionIndexes
+      .map((idx) => q.options.find((opt) => opt.index === idx)?.label ?? `Option ${idx + 1}`)
+      .join(", ")
+    parts.push(labels)
+  }
+  if (entry.text) parts.push(entry.text)
+  return parts.join(" / ") || "(unanswered)"
 }
 
 /** Parse a raw Slack Socket Mode `interactive` payload into a typed interaction. */

@@ -1,10 +1,14 @@
+import { randomUUID } from "node:crypto"
 import type { ServerWebSocket } from "bun"
 import type { Logger } from "@pi-slack-signal/core"
 import {
   CLOSE_PROTOCOL,
   CLOSE_UNAUTHORIZED,
   FRAME_VERSION,
+  type AskAnswerEntry,
+  type AskAnswerFrame,
   type AskOpenFrame,
+  type AskVerdictFrame,
   type HelloOkFrame,
   type HelloFrame,
   type PingFrame,
@@ -17,6 +21,10 @@ import {
 import type { SlackAck, SlackInteraction, SlackSurface } from "./slack.ts"
 import {
   ANSWER_ACTION_ID,
+  ANSWER_MODAL_CALLBACK_ID,
+  answeredQuestionBlocks,
+  answeredQuestionText,
+  extractModalAnswers,
   noticeBlocks,
   noticeText,
   questionBlocks,
@@ -72,6 +80,7 @@ interface SocketData {
 export function createRelay(options: RelayOptions): Relay {
   const now = options.now ?? Date.now
   const sockets = new Map<string, ServerWebSocket<SocketData>>()
+  const pendingSubmissions = new Map<string, { toolCallId: string; userId: string; answers: AskAnswerEntry[] }>()
   const store = options.store
   const slack = options.slack
 
@@ -288,7 +297,113 @@ export function createRelay(options: RelayOptions): Relay {
       return
     }
 
+    if (interaction.type === "view_submission" && interaction.callbackId === ANSWER_MODAL_CALLBACK_ID) {
+      const toolCallId = interaction.privateMetadata
+      const record = await store.getQuestion(toolCallId)
+      if (!record) {
+        await ack()
+        log("ask.submit.missing", { toolCallId, userId: interaction.userId }, "warn")
+        return
+      }
+      if (record.state !== "pending") {
+        await ack()
+        log("ask.submit.stale", { toolCallId, state: record.state })
+        await slack.postEphemeral({
+          channel: record.channel,
+          user: interaction.userId,
+          text: "This question was already answered.",
+        })
+        return
+      }
+
+      const extracted = extractModalAnswers(record.questions, interaction.values)
+      if (!extracted.ok) {
+        await ack({ response_action: "errors", errors: extracted.errors })
+        return
+      }
+
+      // Acknowledge immediately after form validation so Slack closes the modal
+      // well inside its acknowledgement window regardless of plugin round-trip.
+      await ack()
+
+      const socket = sockets.get(record.instanceId)
+      if (!socket || !(await store.getPresence(record.instanceId))) {
+        log("ask.submit.offline", { instanceId: record.instanceId, toolCallId }, "warn")
+        await slack.postEphemeral({
+          channel: record.channel,
+          user: interaction.userId,
+          text: "This pi session is not currently connected.",
+        })
+        return
+      }
+
+      const requestId = randomUUID()
+      pendingSubmissions.set(requestId, {
+        toolCallId,
+        userId: interaction.userId,
+        answers: extracted.answers,
+      })
+
+      const frame: AskAnswerFrame = {
+        v: FRAME_VERSION,
+        type: "ask.answer",
+        instanceId: record.instanceId,
+        toolCallId,
+        requestId,
+        answers: extracted.answers,
+      }
+      send(socket, frame)
+      log("ask.answer", { instanceId: record.instanceId, toolCallId, requestId })
+      return
+    }
+
     await ack()
+  }
+
+  async function handleAskVerdict(frame: AskVerdictFrame): Promise<void> {
+    log("ask.verdict", {
+      instanceId: frame.instanceId,
+      toolCallId: frame.toolCallId,
+      requestId: frame.requestId,
+      ok: frame.ok,
+      ...(frame.code ? { code: frame.code } : {}),
+    })
+
+    const pending = pendingSubmissions.get(frame.requestId)
+    pendingSubmissions.delete(frame.requestId)
+
+    const record = await store.getQuestion(frame.toolCallId)
+    if (!record) return
+
+    const shortSessionId = record.sessionId.slice(0, 8)
+    if (frame.ok) {
+      const answers = pending?.answers ?? []
+      await store.putQuestion({ ...record, state: "answered-slack", updatedAt: now() })
+      await slack.updateMessage({
+        channel: record.channel,
+        ts: record.ts,
+        text: answeredQuestionText({
+          machine: record.machine,
+          shortSessionId,
+          questions: record.questions,
+          answers,
+        }),
+        blocks: answeredQuestionBlocks({
+          machine: record.machine,
+          cwd: record.cwd,
+          shortSessionId,
+          questions: record.questions,
+          answers,
+        }),
+      })
+      log("ask.edit", {
+        instanceId: record.instanceId,
+        toolCallId: record.toolCallId,
+        channel: record.channel,
+        ts: record.ts,
+        state: "answered-slack",
+      })
+    }
   }
 
   const server = Bun.serve<SocketData>({
@@ -345,6 +460,9 @@ export function createRelay(options: RelayOptions): Relay {
         return
       case "ask.open":
         await handleAskOpen(frame)
+        return
+      case "ask.verdict":
+        await handleAskVerdict(frame)
         return
       case "settled":
         await handleSettled(frame)
