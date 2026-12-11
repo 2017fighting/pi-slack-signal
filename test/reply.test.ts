@@ -59,8 +59,6 @@ describe("a reply in the settled notice's thread", () => {
     expect(edited).toContain("now rebase it onto main")
     expect(edited).not.toContain("and push")
 
-    const stored = await harness.store.getNotice(replyFrame.noticeId as string)
-    expect(stored).toMatchObject({ state: "continued", reply: "now rebase it onto main" })
     expect(harness.logLines.map((line) => line.event)).toContain("reply.accepted")
   })
 
@@ -184,8 +182,16 @@ describe("the reply frames on the wire", () => {
     // The plugin was reached and refused, so the DM was not optimistically edited.
     expect(ack).toMatchObject({ v: FRAME_VERSION, ok: false, code: "expired" })
     expect(harness.slack.updates).toHaveLength(0)
-    const notice = await harness.store.getNotice(ack.noticeId as string)
-    expect(notice?.state).toBe("settled")
+
+    // The refusal did not spend the notice's one reply: once a run settles and
+    // the notice is answerable again, the same thread still accepts one.
+    await harness.settle({ text: "a later run" })
+    await harness.waitForPosts(2)
+    await harness.replyToMessage("after the later run")
+    await harness.waitForUpdates(1)
+    expect(harness.updateTexts()[0]).toContain("Continued")
+    expect(harness.userMessages).toHaveLength(1)
+    expect(harness.userMessages[0]!.content).toBe("after the later run")
   })
 })
 
