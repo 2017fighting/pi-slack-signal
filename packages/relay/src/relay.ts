@@ -92,8 +92,12 @@ export interface Relay {
   dropConnections(): void
   /** Handle a Slack interactive event (`block_actions`, `view_submission`, `view_closed`). */
   handleInteraction(interaction: SlackInteraction, ack: SlackAck): Promise<void>
-  /** Handle an inbound DM message event; anything but a thread reply is ignored. */
-  handleMessageEvent(event: SlackMessageEvent): Promise<void>
+  /**
+   * Handle an inbound DM message event; anything but a thread reply is ignored.
+   * Returns `duplicate` when this `eventId` was already handled, so a caller
+   * never needs its own dedupe.
+   */
+  handleMessageEvent(event: SlackMessageEvent): Promise<"handled" | "duplicate">
 }
 
 interface SocketData {
@@ -339,7 +343,18 @@ export function createRelay(options: RelayOptions): Relay {
    * A question's message refuses it (the modal is the only answer path); a
    * notice forwards it and lets the plugin's ack decide the message's state.
    */
-  async function handleMessageEvent(event: SlackMessageEvent): Promise<void> {
+  async function handleMessageEvent(event: SlackMessageEvent): Promise<"handled" | "duplicate"> {
+    // Dedupe first, before any call: a redelivery must cost nothing, not even a log
+    // line per stage. The store holds the claim, so a restart does not re-handle it.
+    if (event.eventId && !(await store.claimEvent(event.eventId, now()))) {
+      log("slack.dedupe", { eventId: event.eventId, ts: event.ts })
+      return "duplicate"
+    }
+    await dispatchMessageEvent(event)
+    return "handled"
+  }
+
+  async function dispatchMessageEvent(event: SlackMessageEvent): Promise<void> {
     if (event.userId !== options.allowedUserId) {
       log("reply.ignored", { user: event.userId, ts: event.ts, reason: "not_allowed" }, "warn")
       return

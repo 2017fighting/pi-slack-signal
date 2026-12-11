@@ -10,6 +10,11 @@ export const DM_TTL_SECONDS = 7 * 24 * 60 * 60
 export const QUESTION_TTL_SECONDS = 7 * 24 * 60 * 60
 /** A notice outlives its run by a week, so a reply the next day still finds its thread. */
 export const NOTICE_TTL_SECONDS = 7 * 24 * 60 * 60
+/**
+ * How long a Slack event id is remembered. Slack retries within minutes, so an
+ * hour is ample and keeps the key space small.
+ */
+export const DEDUPE_TTL_SECONDS = 60 * 60
 
 /**
  * The store the relay process actually uses: the shared Valkey, so a restart
@@ -25,6 +30,7 @@ export function valkeyStore(options: { url: string; db?: number; keyPrefix?: str
   const questionKey = (toolCallId: string): string => `${prefix}question:${toolCallId}`
   const noticeKey = (noticeId: string): string => `${prefix}notice:${noticeId}`
   const threadKey = (channel: string, ts: string): string => `${prefix}thread:${channel}:${ts}`
+  const eventKey = (eventId: string): string => `${prefix}dedupe:${eventId}`
 
   return {
     async putPresence(presence) {
@@ -161,6 +167,11 @@ export function valkeyStore(options: { url: string; db?: number; keyPrefix?: str
       } catch {
         return undefined
       }
+    },
+    async claimEvent(eventId) {
+      // SET NX is the claim: the first delivery wins it, every redelivery loses.
+      const claimed = await redis.set(eventKey(eventId), "1", "EX", DEDUPE_TTL_SECONDS, "NX")
+      return claimed === "OK"
     },
   }
 }

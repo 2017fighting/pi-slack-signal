@@ -90,6 +90,12 @@ export interface SlackMessageEvent {
   threadTs?: string
   userId: string
   text: string
+  /**
+   * Slack's own id for the event, so the same envelope delivered twice is
+   * handled once. Optional because a caller that has no envelope id (a test, or
+   * a future transport) still gets the rest of the handling.
+   */
+  eventId?: string
 }
 
 export interface SlackSurface {

@@ -242,3 +242,34 @@ describe("a relay restart", () => {
     expect(harness.updateTexts()[0]).toContain("node-postgres")
   })
 })
+
+describe("a Slack event delivered twice", () => {
+  test("is handled once when the same event_id arrives twice", async () => {
+    harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    harness.openQuestion({ toolCallId: "call-dupe-1", questions: singleQuestion })
+    await harness.waitForPosts(1)
+    const post = harness.slack.posts[0]!
+
+    const reply = {
+      channel: post.channel,
+      ts: "17.000200",
+      threadTs: post.ts,
+      userId: "U0ALLOWLIST",
+      text: "answered twice",
+    }
+
+    // Slack redelivers the same envelope: same event_id, same body.
+    expect(await harness.relay.handleMessageEvent({ ...reply, eventId: "Ev0001" })).toBe("handled")
+    expect(await harness.relay.handleMessageEvent({ ...reply, eventId: "Ev0001" })).toBe("duplicate")
+
+    // The reply under a question is refused once, not twice.
+    await harness.waitForEphemerals(1)
+    await Bun.sleep(80)
+    expect(harness.slack.ephemerals).toHaveLength(1)
+    const dupe = harness.logLines.find((line) => line.event === "slack.dedupe")
+    expect(dupe).toMatchObject({ eventId: "Ev0001" })
+  })
+})
