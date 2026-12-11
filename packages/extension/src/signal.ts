@@ -260,8 +260,16 @@ function textOf(content: unknown): string {
   return parts.join("\n")
 }
 
+/**
+ * The cap is on characters, but a cut through a word reads as a typo. Step back
+ * to the last boundary unless that would throw the answer away: one unbroken
+ * token longer than the cap is still better cut than dropped.
+ */
 export function cut(text: string, limit: number): { text: string; truncated: boolean } {
-  return text.length <= limit ? { text, truncated: false } : { text: text.slice(0, limit), truncated: true }
+  if (text.length <= limit) return { text, truncated: false }
+  const slice = text.slice(0, limit)
+  const boundary = Math.max(slice.lastIndexOf(" "), slice.lastIndexOf("\n"), slice.lastIndexOf("\t"))
+  return { text: boundary > 0 ? slice.slice(0, boundary) : slice, truncated: true }
 }
 
 function record(logger: Logger, env: Environment, state: Omit<Parameters<typeof writeState>[0], "updatedAt">): void {
