@@ -47,11 +47,11 @@ function verify(env: Record<string, string>): Verified {
   for (const raw of output.split("\n")) {
     const match = /^\((pass|skip|fail|todo)\) (.*)$/.exec(raw.trim())
     if (!match) continue
-    const rest = match[2].replace(/ \[\d+(?:\.\d+)?m?s\]$/, "")
+    const rest = (match[2] ?? "").replace(/ \[\d+(?:\.\d+)?m?s\]$/, "")
     const label = /^(.*) \[([^\]]*)\]$/.exec(rest)
     reported.push({
       status: match[1] as Reported["status"],
-      name: label ? label[1] : rest,
+      name: label ? (label[1] ?? rest) : rest,
       label: label?.[2],
     })
   }
@@ -60,6 +60,16 @@ function verify(env: Record<string, string>): Verified {
 
 function storeTests(run: Verified): Reported[] {
   return run.reported.filter((r) => STORE_TESTS.some((prefix) => r.name.includes(prefix)))
+}
+
+/** Whether this machine can give the suite a server at all: `VALKEY_URL`, or a `redis-server`. */
+function serverAvailable(): boolean {
+  if (process.env.VALKEY_URL?.trim()) return true
+  const found = Bun.spawnSync(["/usr/bin/env", "sh", "-c", "command -v redis-server"], {
+    stdout: "ignore",
+    stderr: "ignore",
+  })
+  return found.exitCode === 0
 }
 
 describe("the real-server suite's report", () => {
@@ -77,7 +87,9 @@ describe("the real-server suite's report", () => {
     expect(run.output).toContain("0 fail")
   }, 60_000)
 
-  test("with a redis-server on PATH, every store test reports a pass and no skip label", () => {
+  // The ran half can only be observed where a server exists. Without one this
+  // machine proves the skipped half alone, which is the half CI can check.
+  test.skipIf(!serverAvailable())("with a redis-server on PATH, every store test reports a pass and no skip label", () => {
     const run = verify({})
 
     expect(run.exitCode).toBe(0)
