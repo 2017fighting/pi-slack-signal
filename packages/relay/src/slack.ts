@@ -112,14 +112,14 @@ export const PREVIEW_TRUNCATED = "_… preview truncated_"
 export const MESSAGE_TRUNCATED = "_… message truncated_"
 
 /**
- * How many characters one option's preview may occupy in the message, decided
- * by measuring this repository rather than guessed: preview-shaped content
- * here (the longest paragraphs, fences and contiguous code regions across
- * `.md` and `.ts` files) has a median of 319 characters, a 90th percentile of
- * 844, a 99th percentile of 2,125, and a maximum of 4,290. 1,600 keeps four
- * previews inside two sections' worth of the message, which is what leaving
- * room for the questions and options needs, and cuts about one preview in a
- * hundred.
+ * How many characters one option's preview may occupy in the message, measured
+ * from this repository rather than guessed; `bun run scripts/measure-preview-budget.ts`
+ * re-derives it. Preview-shaped content here (fences, paragraphs of 200+ characters
+ * and contiguous code regions across every `.md` and `.ts` file) has a median of
+ * 312 characters, a 90th percentile of 768, a 99th percentile of 2,256 and a
+ * maximum of 7,473. At 1,600 about 1.6% of previews are cut, and the largest
+ * questionnaire the tool allows — sixteen previews — still fits under Slack's
+ * per-message budget with room for every question and option.
  */
 export const PREVIEW_CHARS = 1600
 
