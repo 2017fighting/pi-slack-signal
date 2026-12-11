@@ -48,12 +48,50 @@ export interface Store {
   /** Question-to-message mapping, keyed by `toolCallId`, surviving relay restarts. */
   putQuestion(question: QuestionRecord): Promise<void>
   getQuestion(toolCallId: string): Promise<QuestionRecord | undefined>
+  /** Notice-to-message mapping, keyed by `noticeId`, so a reply can find its thread. */
+  putNotice(notice: NoticeRecord): Promise<void>
+  getNotice(noticeId: string): Promise<NoticeRecord | undefined>
+  /**
+   * Consume a notice's one reply: `settled` -> `continued`, and only that move.
+   * Returns true for the caller that won, so two replies cannot both be accepted.
+   */
+  consumeNotice(noticeId: string, reply: string, at: number): Promise<boolean>
+  /** What a DM thread belongs to, so a thread reply knows what it replied to. */
+  getThreadOwner(channel: string, ts: string): Promise<ThreadOwner | undefined>
 }
+
+/**
+ * A posted settled notice. `settled` is the only state a reply is accepted in:
+ * the one-shot chance is spent by whoever consumes it first.
+ */
+export interface NoticeRecord {
+  noticeId: string
+  instanceId: string
+  sessionId: string
+  machine: string
+  cwd: string
+  channel: string
+  ts: string
+  status: "completed" | "aborted"
+  /** The run's final text as posted, so an edit can keep the body it replaced. */
+  text: string
+  truncated: boolean
+  state: "settled" | "continued"
+  /** The accepted reply's first line, kept so the DM edit can show it. */
+  reply?: string
+  settledAt: number
+  updatedAt: number
+}
+
+/** What a DM thread belongs to, so a thread reply knows what it replied to. */
+export type ThreadOwner = { kind: "question"; toolCallId: string } | { kind: "notice"; noticeId: string }
 
 export function memoryStore(): Store {
   const presence = new Map<string, Presence>()
   const dms = new Map<string, string>()
   const questions = new Map<string, QuestionRecord>()
+  const notices = new Map<string, NoticeRecord>()
+  const threads = new Map<string, ThreadOwner>()
   return {
     async putPresence(next) {
       presence.set(next.instanceId, { ...next })
@@ -80,10 +118,29 @@ export function memoryStore(): Store {
     },
     async putQuestion(next) {
       questions.set(next.toolCallId, structuredClone(next))
+      threads.set(`${next.channel}:${next.ts}`, { kind: "question", toolCallId: next.toolCallId })
     },
     async getQuestion(toolCallId) {
       const found = questions.get(toolCallId)
       return found ? structuredClone(found) : undefined
+    },
+    async putNotice(next) {
+      notices.set(next.noticeId, structuredClone(next))
+      threads.set(`${next.channel}:${next.ts}`, { kind: "notice", noticeId: next.noticeId })
+    },
+    async getNotice(noticeId) {
+      const found = notices.get(noticeId)
+      return found ? structuredClone(found) : undefined
+    },
+    async consumeNotice(noticeId, reply, at) {
+      const found = notices.get(noticeId)
+      if (!found || found.state !== "settled") return false
+      notices.set(noticeId, { ...found, state: "continued", reply, updatedAt: at })
+      return true
+    },
+    async getThreadOwner(channel, ts) {
+      const found = threads.get(`${channel}:${ts}`)
+      return found ? { ...found } : undefined
     },
   }
 }

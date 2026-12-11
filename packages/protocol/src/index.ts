@@ -128,22 +128,69 @@ export interface PingFrame extends FrameBase {
   at: number
 }
 
+/** Relay -> plugin: the user's one reply under a settled notice, as text. */
+export interface ReplyFrame extends FrameBase {
+  type: "reply"
+  instanceId: string
+  noticeId: string
+  sessionId: string
+  /** Unique per attempt, so an ack is matched to the reply that caused it. */
+  replyId: string
+  /** Slack's own `ts` for the reply, for logs only. */
+  replyTs: string
+  /** The reply, verbatim. It is a user message and never parsed as a command. */
+  text: string
+}
+
+/**
+ * Why a reply was refused. `expired` covers both a running instance and a
+ * finished session: from the notice's point of view the one-shot chance is gone.
+ */
+export type ReplyAckCode = "consumed" | "expired" | "not_found"
+
+/** Plugin -> relay: the plugin's authoritative verdict for one `reply`. */
+export interface ReplyAckFrame extends FrameBase {
+  type: "reply.ack"
+  instanceId: string
+  noticeId: string
+  replyId: string
+  ok: boolean
+  code?: ReplyAckCode
+  reason?: string
+}
+
 export interface PongFrame extends FrameBase {
   type: "pong"
   at: number
 }
 
 /** Frames a plugin may send. */
-export type PluginFrame = HelloFrame | SessionFrame | AskOpenFrame | AskVerdictFrame | SettledFrame | PongFrame
+export type PluginFrame =
+  | HelloFrame
+  | SessionFrame
+  | AskOpenFrame
+  | AskVerdictFrame
+  | SettledFrame
+  | ReplyAckFrame
+  | PongFrame
 
 /** Frames a relay may send. */
-export type RelayFrame = HelloOkFrame | AskAnswerFrame | PingFrame
+export type RelayFrame = HelloOkFrame | AskAnswerFrame | ReplyFrame | PingFrame
 
 export type AnyFrame = PluginFrame | RelayFrame
 
-const PLUGIN_TYPES = new Set(["hello", "session", "ask.open", "ask.verdict", "settled", "pong"])
-const RELAY_TYPES = new Set(["hello.ok", "ask.answer", "ping"])
+const PLUGIN_TYPES = new Set([
+  "hello",
+  "session",
+  "ask.open",
+  "ask.verdict",
+  "settled",
+  "reply.ack",
+  "pong",
+])
+const RELAY_TYPES = new Set(["hello.ok", "ask.answer", "reply", "ping"])
 const VERDICT_CODES = new Set<AskVerdictCode>(["not_found", "invalid_payload", "invalid_answer", "unsupported_host"])
+const REPLY_ACK_CODES = new Set<ReplyAckCode>(["consumed", "expired", "not_found"])
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null
@@ -234,6 +281,12 @@ export function decodePluginFrame(raw: string): PluginFrame | undefined {
       if (!isString(parsed.text) || typeof parsed.truncated !== "boolean") return undefined
       if (typeof parsed.settledAt !== "number") return undefined
       return parsed as unknown as SettledFrame
+    case "reply.ack":
+      if (!isString(parsed.instanceId) || !isString(parsed.noticeId) || !isString(parsed.replyId)) return undefined
+      if (typeof parsed.ok !== "boolean") return undefined
+      if (parsed.code !== undefined && !REPLY_ACK_CODES.has(parsed.code as ReplyAckCode)) return undefined
+      if (parsed.reason !== undefined && !isString(parsed.reason)) return undefined
+      return parsed as unknown as ReplyAckFrame
     case "pong":
       return parsed as unknown as PongFrame
     default:
@@ -262,6 +315,10 @@ export function decodeRelayFrame(raw: string): RelayFrame | undefined {
       if (!Array.isArray(parsed.answers) || !parsed.answers.every(isAskAnswerEntry)) return undefined
       if (parsed.globalNote !== undefined && !isString(parsed.globalNote)) return undefined
       return parsed as unknown as AskAnswerFrame
+    case "reply":
+      if (!isString(parsed.instanceId) || !isString(parsed.noticeId) || !isString(parsed.sessionId)) return undefined
+      if (!isString(parsed.replyId) || !isString(parsed.replyTs) || !isString(parsed.text)) return undefined
+      return parsed as unknown as ReplyFrame
     case "ping":
       return typeof parsed.at === "number" ? (parsed as unknown as PingFrame) : undefined
     default:

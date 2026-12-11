@@ -8,10 +8,11 @@ asked; when a run settles, the result arrives and a reply in its thread continue
 Pi keeps running on your machine. Slack carries notices and decisions, and never becomes a
 bot that drives the agent.
 
-> **Status: in progress.** The first slice is built: the package installs with
-> `pi install git:`, a `tui` session connects to the relay from `PISIG_URL` and
-> `PISIG_TOKEN`, and each settled run posts one DM with its status and final text.
-> Questions and replies are the next tickets; the design is settled in
+> **Status: in progress.** The package installs with `pi install git:`, a `tui` session
+> connects to the relay from `PISIG_URL` and `PISIG_TOKEN`, each settled run posts one DM
+> with its status and final text, a pending question is answerable from Slack, and a reply
+> in a notice's thread continues the run. Full questionnaire fidelity and lifecycle
+> resilience are the next tickets; the design is settled in
 > [the spec](.scratch/pi-slack-signal/spec.md) and broken into
 > [nine dependency-ordered tickets](.scratch/pi-slack-signal/issues/).
 
@@ -24,7 +25,10 @@ bot that drives the agent.
   structured answer the terminal dialog produces. Whichever window answers first wins, and
   the message is edited to say which one it was.
 - **A notice.** `agent_settled` becomes one message with the status and the final assistant
-  text. A reply in its thread becomes a user message for the same session, exactly once.
+  text. A reply in its thread becomes a user message for the same session, exactly once: the
+  message is edited to `Continued` with the reply's first line, and any later reply — or one
+  arriving while pi is running again, or after the session ended — is refused with an
+  ephemeral note and injects nothing.
 
 ## Install
 

@@ -6,11 +6,30 @@ import {
   type SlackAck,
   type SlackEphemeral,
   type SlackInteraction,
+  type SlackMessageEvent,
   type SlackOpenModal,
   type SlackPost,
   type SlackSurface,
   type SlackUpdate,
 } from "./slack.ts"
+
+/**
+ * A DM `message` event, or `undefined` for the many events that are not one:
+ * edits, bot messages, and anything that is not a user's own words.
+ */
+function readMessageEvent(event: Record<string, unknown>): SlackMessageEvent | undefined {
+  if (event.type !== "message") return undefined
+  if (event.subtype !== undefined || event.bot_id !== undefined) return undefined
+  if (typeof event.user !== "string" || typeof event.channel !== "string") return undefined
+  if (typeof event.ts !== "string" || typeof event.text !== "string") return undefined
+  return {
+    channel: event.channel,
+    ts: event.ts,
+    ...(typeof event.thread_ts === "string" ? { threadTs: event.thread_ts } : {}),
+    userId: event.user,
+    text: event.text,
+  }
+}
 
 /**
  * The Slack app, over the two official clients. Bolt is not a dependency: the
@@ -25,8 +44,8 @@ export interface LiveSlackOptions {
   logger: Logger
   /** The one Slack user allowed to act. Every other sender is ignored. */
   allowedUserId: string
-  /** An inbound Socket Mode event, already deduped by `event_id`. */
-  onEvent?: (event: Record<string, unknown>) => void
+  /** An inbound DM message, already deduped by `event_id` and allowlist-checked. */
+  onMessage?: (event: SlackMessageEvent) => Promise<void> | void
   /** An inbound Socket Mode interactive payload (`block_actions`, `view_submission`, `view_closed`). */
   onInteraction?: (interaction: SlackInteraction, ack: SlackAck) => Promise<void> | void
 }
@@ -127,7 +146,8 @@ export function createLiveSlack(options: LiveSlackOptions): LiveSlack {
           options.logger.warn("slack.not_allowed", { user: user ?? "(none)" })
           return
         }
-        options.onEvent?.(payload)
+        const message = readMessageEvent(payload)
+        if (message) await options.onMessage?.(message)
       })
       await socket.start()
       options.logger.info("slack.socket_mode", { connected: true })
