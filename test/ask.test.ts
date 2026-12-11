@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { delayMs } from "../packages/extension/src/config.ts"
+import { FRAME_VERSION } from "../packages/protocol/src/index.ts"
 import { flatBlocks, startHarness, TEST_TOKEN, type AskPromptQuestion, type Harness } from "./harness.ts"
 
 let harness: Harness | undefined
@@ -95,7 +96,7 @@ describe("a pending question after the configured delay", () => {
       unknown
     >
     expect(openFrame).toBeDefined()
-    expect(openFrame.v).toBe(1)
+    expect(openFrame.v).toBe(FRAME_VERSION)
     expect(openFrame.toolCallId).toBe("call-shape-1")
     expect(openFrame.questions).toEqual([
       {
@@ -283,7 +284,7 @@ describe("submitting an answer from the modal", () => {
       string,
       unknown
     >
-    expect(verdict).toMatchObject({ v: 1, type: "ask.verdict", toolCallId: "call-radio-1", ok: true })
+    expect(verdict).toMatchObject({ v: FRAME_VERSION, type: "ask.verdict", toolCallId: "call-radio-1", ok: true })
   })
 
   test("non-blank free text emits text and no optionIndexes (overriding any radio choice) and edits the DM", async () => {
@@ -361,7 +362,7 @@ describe("submitting an answer from the modal", () => {
       unknown
     >
     expect(verdict).toMatchObject({
-      v: 1,
+      v: FRAME_VERSION,
       type: "ask.verdict",
       toolCallId: "call-refused-1",
       ok: false,
