@@ -435,6 +435,42 @@ export function terminalCancelledText(input: {
   return `Cancelled in the terminal · ${input.machine} · ${input.shortSessionId}: ${summary}`
 }
 
+/** Status-only DM blocks when a question closed in the terminal without a tool result (no button). */
+export function terminalClosedBlocks(input: {
+  machine: string
+  cwd: string
+  shortSessionId: string
+  questions: AskQuestion[]
+}): unknown[] {
+  const blocks: unknown[] = [
+    {
+      type: "section",
+      text: {
+        type: "mrkdwn",
+        text: `*Closed in the terminal* · \`${input.machine}\` · \`${input.cwd}\` · \`${input.shortSessionId}\``,
+      },
+    },
+  ]
+
+  for (const q of input.questions) {
+    blocks.push({
+      type: "section",
+      text: { type: "mrkdwn", text: clamp(`*${q.question}*`) },
+    })
+  }
+
+  return blocks
+}
+
+export function terminalClosedText(input: {
+  machine: string
+  shortSessionId: string
+  questions: AskQuestion[]
+}): string {
+  const summary = input.questions.map((q) => q.question).join(" / ")
+  return `Closed in the terminal · ${input.machine} · ${input.shortSessionId}: ${summary}`
+}
+
 /** Settled question DM blocks after a `not_found` refusal (no button). */
 export function alreadyAnsweredBlocks(input: {
   machine: string
