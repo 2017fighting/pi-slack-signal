@@ -15,6 +15,13 @@
     "build": "tsc --noEmit",
     "test": "bun test"
   },
+  "dependencies": {
+    "@pi-slack-signal/core": "*",
+    "@pi-slack-signal/protocol": "*"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "^1.8.0",
     "@types/bun": "^1.2.0",
