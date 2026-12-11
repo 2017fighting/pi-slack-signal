@@ -67,3 +67,44 @@ describe("a session that ends", () => {
     expect(JSON.stringify([...harness.logLines, ...harness.extensionLog()])).not.toContain(TEST_TOKEN)
   })
 })
+
+describe("an instance that goes silent", () => {
+  test("is expired like a session end, and its presence record is removed", async () => {
+    // No ping inside the test's life, so the presence record written at connect
+    // is never refreshed: exactly what a killed pi leaves behind. The sweep runs
+    // on its own fast cadence so the window is reachable without waiting 15 s.
+    harness = await startHarness({
+      env: { PISIG_DELAY_SECONDS: "0.02" },
+      relayHeartbeatMs: 5_000,
+      sweepMs: 25,
+      staleAfterMs: 100,
+    })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    harness.openQuestion({ toolCallId: "call-stale-1", questions: singleQuestion })
+    await harness.waitForPosts(1)
+    const post = harness.slack.posts[0]!
+
+    await harness.waitForUpdates(1)
+    const update = harness.slack.updates[0]!
+    expect(update.channel).toBe(post.channel)
+    expect(update.ts).toBe(post.ts)
+    expect(findButtons(update.blocks)).toHaveLength(0)
+    expect(harness.updateTexts()[0]).toContain("Session ended")
+    expect((await harness.store.getQuestion("call-stale-1"))?.state).toBe("expired")
+
+    // The record is gone before anything can look at it and call the instance live.
+    expect(await harness.store.listPresence()).toHaveLength(0)
+
+    const stale = harness.logLines.find((line) => line.event === "presence.stale")
+    expect(stale).toBeDefined()
+    const expire = harness.logLines.find((line) => line.event === "ask.expire")
+    expect(expire).toMatchObject({ toolCallId: "call-stale-1", state: "expired", reason: "stale" })
+
+    // A click before the plugin has dialled again is refused, not answered.
+    await harness.clickAnswer(0)
+    await harness.waitForEphemerals(1)
+    expect(harness.slack.modals).toHaveLength(0)
+  })
+})

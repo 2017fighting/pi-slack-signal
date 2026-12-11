@@ -77,6 +77,8 @@ export interface RelayOptions {
   heartbeatMs?: number
   /** How long an instance may stay silent before its presence record is removed. */
   staleAfterMs?: number
+  /** How often the relay looks for a silent instance; defaults to `heartbeatMs`. */
+  sweepMs?: number
   logger?: Logger
   onFrame?: (direction: "in" | "out", frame: PluginFrame | RelayFrame) => void
   now?: () => number
@@ -899,7 +901,7 @@ export function createRelay(options: RelayOptions): Relay {
   const staleAfter = options.staleAfterMs ?? Math.max(HEARTBEAT_GRACE_MS, period * 3)
   const sweep = setInterval(() => {
     void sweepStale(now() - staleAfter).catch(() => undefined)
-  }, period)
+  }, options.sweepMs ?? period)
   sweep.unref?.()
 
   /**
@@ -914,6 +916,9 @@ export function createRelay(options: RelayOptions): Relay {
       const socket = sockets.get(presence.instanceId)
       socket?.close(4408, "stale")
       sockets.delete(presence.instanceId)
+      // A silent instance is ended by the same rule as one that said goodbye:
+      // its pending messages stop being answerable before its record disappears.
+      await expireInstanceQuestions(presence.instanceId, "stale")
       await store.removePresence(presence.instanceId)
     }
   }

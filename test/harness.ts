@@ -30,6 +30,8 @@ export interface HarnessOptions {
   relayHeartbeatMs?: number
   /** How long the relay lets an instance stay silent before it is gone. */
   staleAfterMs?: number
+  /** How often the relay looks for a silent instance, so a test need not wait 15 s. */
+  sweepMs?: number
   /** How long the extension waits for `tool_result` after `blocked: false` before degrading. */
   resultWaitMs?: number
 }
@@ -205,6 +207,7 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
       slack,
       heartbeatMs: options.relayHeartbeatMs ?? 15_000,
       staleAfterMs: options.staleAfterMs,
+      sweepMs: options.sweepMs,
       onFrame: (direction, frame) => frames.push({ direction, frame }),
       logger: relayLogger,
     })
