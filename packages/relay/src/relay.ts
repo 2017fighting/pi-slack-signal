@@ -484,7 +484,19 @@ export function createRelay(options: RelayOptions): Relay {
     })
 
     const record = await store.getQuestion(frame.toolCallId)
-    if (!record) return
+    if (!record) {
+      log("ask.closed.skipped", { instanceId: frame.instanceId, toolCallId: frame.toolCallId, reason: "missing" })
+      return
+    }
+    if (record.state !== "pending") {
+      log("ask.closed.skipped", {
+        instanceId: frame.instanceId,
+        toolCallId: frame.toolCallId,
+        reason: "already_settled",
+        state: record.state,
+      })
+      return
+    }
 
     const shortSessionId = record.sessionId.slice(0, 8)
     if (frame.outcome === "cancelled") {
