@@ -22,6 +22,8 @@ import type { SlackAck, SlackInteraction, SlackSurface } from "./slack.ts"
 import {
   ANSWER_ACTION_ID,
   ANSWER_MODAL_CALLBACK_ID,
+  alreadyAnsweredBlocks,
+  alreadyAnsweredText,
   answeredQuestionBlocks,
   answeredQuestionText,
   extractModalAnswers,
@@ -403,7 +405,49 @@ export function createRelay(options: RelayOptions): Relay {
         ts: record.ts,
         state: "answered-slack",
       })
+      return
     }
+
+    const userId = pending?.userId ?? options.allowedUserId
+    if (frame.code === "not_found") {
+      await store.putQuestion({ ...record, state: "answered-terminal", updatedAt: now() })
+      await slack.updateMessage({
+        channel: record.channel,
+        ts: record.ts,
+        text: alreadyAnsweredText({
+          machine: record.machine,
+          shortSessionId,
+          questions: record.questions,
+        }),
+        blocks: alreadyAnsweredBlocks({
+          machine: record.machine,
+          cwd: record.cwd,
+          shortSessionId,
+          questions: record.questions,
+        }),
+      })
+      log("ask.edit", {
+        instanceId: record.instanceId,
+        toolCallId: record.toolCallId,
+        channel: record.channel,
+        ts: record.ts,
+        state: "already-answered",
+      })
+      await slack.postEphemeral({
+        channel: record.channel,
+        user: userId,
+        text: "This question was already answered in the terminal. Nothing was changed.",
+      })
+      log("ask.ephemeral", { toolCallId: record.toolCallId, channel: record.channel, reason: "not_found" })
+      return
+    }
+
+    await slack.postEphemeral({
+      channel: record.channel,
+      user: userId,
+      text: frame.reason ? `Answer was refused: ${frame.reason}` : "Answer was refused by pi.",
+    })
+    log("ask.ephemeral", { toolCallId: record.toolCallId, channel: record.channel, reason: frame.code ?? "refused" })
   }
 
   const server = Bun.serve<SocketData>({

@@ -346,6 +346,42 @@ export function answeredQuestionText(input: {
   return `Answered in Slack · ${input.machine} · ${input.shortSessionId}\n${lines.join("\n")}`
 }
 
+/** Settled question DM blocks after a `not_found` refusal (no button). */
+export function alreadyAnsweredBlocks(input: {
+  machine: string
+  cwd: string
+  shortSessionId: string
+  questions: AskQuestion[]
+}): unknown[] {
+  const blocks: unknown[] = [
+    {
+      type: "section",
+      text: {
+        type: "mrkdwn",
+        text: `*Already answered* · \`${input.machine}\` · \`${input.cwd}\` · \`${input.shortSessionId}\``,
+      },
+    },
+  ]
+
+  for (const q of input.questions) {
+    blocks.push({
+      type: "section",
+      text: { type: "mrkdwn", text: clamp(`*${q.question}*`) },
+    })
+  }
+
+  return blocks
+}
+
+export function alreadyAnsweredText(input: {
+  machine: string
+  shortSessionId: string
+  questions: AskQuestion[]
+}): string {
+  const summary = input.questions.map((q) => q.question).join(" / ")
+  return `Already answered · ${input.machine} · ${input.shortSessionId}: ${summary}`
+}
+
 function formatChosenAnswer(q: AskQuestion, entry: AskAnswerEntry | undefined): string {
   if (!entry) return "(unanswered)"
   const parts: string[] = []
