@@ -1,10 +1,17 @@
 /**
  * The wire contract the spec's table names, append-only.
  *
- * Every frame carries `v`, and a reader accepts exactly this major version:
- * a peer that cannot speak it is refused at `hello` rather than half-understood.
+ * Every frame carries `v`. The version names the frame *shape*: 2 adds an
+ * optional `preview` body to an ask option, which is the whole of the change
+ * ticket 04 needed, and no frame type was added for it. A reader accepts every
+ * version from `MIN_FRAME_VERSION` up to `FRAME_VERSION`, because an older
+ * frame is a valid subset of the newer shape (append-only); a peer speaking a
+ * higher version than this build is refused at `hello` rather than
+ * half-understood.
  */
-export const FRAME_VERSION = 1
+export const FRAME_VERSION = 2
+/** The oldest frame shape this build still reads. */
+export const MIN_FRAME_VERSION = 1
 
 /** Close codes a peer uses for a frame it will refuse again if sent again. */
 export const CLOSE_UNAUTHORIZED = 4401
@@ -281,6 +288,16 @@ function isAskClosedAnswer(value: unknown): value is AskClosedAnswer {
   return true
 }
 
+/** A version this build reads: current or older, never a newer shape it cannot know. */
+function isFrameVersion(value: unknown): boolean {
+  return (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= MIN_FRAME_VERSION &&
+    value <= FRAME_VERSION
+  )
+}
+
 /** A frame this build understands, or `undefined` for anything else on the wire. */
 export function decodePluginFrame(raw: string): PluginFrame | undefined {
   let parsed: unknown
@@ -290,7 +307,7 @@ export function decodePluginFrame(raw: string): PluginFrame | undefined {
     return undefined
   }
   if (!isRecord(parsed)) return undefined
-  if (parsed.v !== FRAME_VERSION) return undefined
+  if (!isFrameVersion(parsed.v)) return undefined
   if (!isString(parsed.type) || !PLUGIN_TYPES.has(parsed.type)) return undefined
 
   switch (parsed.type) {
@@ -356,7 +373,7 @@ export function decodeRelayFrame(raw: string): RelayFrame | undefined {
     return undefined
   }
   if (!isRecord(parsed)) return undefined
-  if (parsed.v !== FRAME_VERSION) return undefined
+  if (!isFrameVersion(parsed.v)) return undefined
   if (!isString(parsed.type) || !RELAY_TYPES.has(parsed.type)) return undefined
 
   switch (parsed.type) {

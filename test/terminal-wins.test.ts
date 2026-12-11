@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
+import { FRAME_VERSION } from "../packages/protocol/src/index.ts"
 import { findButtons, startHarness, TEST_TOKEN, waitUntil, type AskPromptQuestion, type Harness } from "./harness.ts"
 
 let harness: Harness | undefined
@@ -100,7 +101,7 @@ describe("when the terminal answers first", () => {
       unknown
     >
     expect(closedFrame).toBeDefined()
-    expect(closedFrame.v).toBe(1)
+    expect(closedFrame.v).toBe(FRAME_VERSION)
     expect(closedFrame.toolCallId).toBe("call-term-ans-1")
     expect(closedFrame.outcome).toBe("answered")
 
@@ -165,7 +166,7 @@ describe("when the terminal cancels first", () => {
       unknown
     >
     expect(closedFrame).toMatchObject({
-      v: 1,
+      v: FRAME_VERSION,
       type: "ask.closed",
       toolCallId: "call-term-cancel-1",
       outcome: "cancelled",
@@ -218,7 +219,7 @@ describe("when tool_result never arrives", () => {
     const closedFrames = harness.frames.filter((f) => f.frame.type === "ask.closed")
     expect(closedFrames).toHaveLength(1)
     expect(closedFrames[0]!.frame).toMatchObject({
-      v: 1,
+      v: FRAME_VERSION,
       type: "ask.closed",
       toolCallId: "call-missing-res-1",
       outcome: "unknown",
@@ -386,7 +387,7 @@ describe("Slack submit losing the race to a terminal answer", () => {
       unknown
     >
     expect(verdict).toMatchObject({
-      v: 1,
+      v: FRAME_VERSION,
       type: "ask.verdict",
       toolCallId: "call-lose-race-1",
       ok: false,

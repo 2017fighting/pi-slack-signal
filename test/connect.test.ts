@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { startHarness, type Harness } from "./harness.ts"
+import { FRAME_VERSION } from "../packages/protocol/src/index.ts"
 
 let harness: Harness | undefined
 
@@ -31,7 +32,7 @@ describe("a configured tui session", () => {
 
     const types = harness.frames.map((f) => f.frame.type)
     expect(types.slice(0, 3)).toEqual(["hello", "hello.ok", "session"])
-    for (const { frame } of harness.frames) expect(frame.v).toBe(1)
+    for (const { frame } of harness.frames) expect(frame.v).toBe(FRAME_VERSION)
   })
 
 })

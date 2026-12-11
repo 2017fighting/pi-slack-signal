@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { startHarness, TEST_TOKEN, type Harness } from "./harness.ts"
+import { FRAME_VERSION } from "../packages/protocol/src/index.ts"
 
 let harness: Harness | undefined
 
@@ -73,7 +74,7 @@ describe("the wire", () => {
     expect(seen.has("ask.answer")).toBe(true)
     expect(seen.has("ask.verdict")).toBe(true)
     expect(seen.has("ask.closed")).toBe(true)
-    for (const { frame } of harness.frames) expect(frame.v).toBe(1)
+    for (const { frame } of harness.frames) expect(frame.v).toBe(FRAME_VERSION)
   })
 
   test("versions every frame and sends no unversioned frame", async () => {
@@ -83,7 +84,7 @@ describe("the wire", () => {
     await harness.settle({ text: "done" })
     await harness.waitForPosts(1)
 
-    for (const { frame } of harness.frames) expect(frame.v).toBe(1)
+    for (const { frame } of harness.frames) expect(frame.v).toBe(FRAME_VERSION)
   })
 
   test("the settle frame carries the status and the run's final text", async () => {

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { startHarness, TEST_TOKEN, type AskPromptQuestion, type Harness } from "./harness.ts"
+import { FRAME_VERSION } from "../packages/protocol/src/index.ts"
 
 let harness: Harness | undefined
 
@@ -40,7 +41,7 @@ describe("a reply in the settled notice's thread", () => {
       string,
       unknown
     >
-    expect(replyFrame).toMatchObject({ v: 1, type: "reply", instanceId: harness.signal().instanceId })
+    expect(replyFrame).toMatchObject({ v: FRAME_VERSION, type: "reply", instanceId: harness.signal().instanceId })
     expect(replyFrame.text).toBe("now rebase it onto main\nand push")
 
     // It became a user message, verbatim, and never a command.
@@ -154,7 +155,7 @@ describe("a reply in the settled notice's thread", () => {
 })
 
 describe("the reply frames on the wire", () => {
-  test("only reply and reply.ack carry a reply, both versioned at v1", async () => {
+  test("only reply and reply.ack carry a reply, both versioned", async () => {
     harness = await startHarness()
     await settleOneRun(harness)
     await harness.replyToMessage("go on")
@@ -164,10 +165,10 @@ describe("the reply frames on the wire", () => {
     expect(replyFrames.map((f) => `${f.direction}:${f.frame.type}`).sort()).toEqual(["in:reply.ack", "out:reply"])
 
     const ack = replyFrames.find((f) => f.frame.type === "reply.ack")!.frame as unknown as Record<string, unknown>
-    expect(ack).toMatchObject({ v: 1, ok: true, instanceId: harness.signal().instanceId })
+    expect(ack).toMatchObject({ v: FRAME_VERSION, ok: true, instanceId: harness.signal().instanceId })
     expect(ack.noticeId).toBe((replyFrames.find((f) => f.frame.type === "reply")!.frame as unknown as Record<string, unknown>).noticeId)
     expect(ack.replyId).toBe((replyFrames.find((f) => f.frame.type === "reply")!.frame as unknown as Record<string, unknown>).replyId)
-    for (const { frame } of harness.frames) expect(frame.v).toBe(1)
+    for (const { frame } of harness.frames) expect(frame.v).toBe(FRAME_VERSION)
   })
 
   test("the message state follows the plugin's ack, never the click", async () => {
@@ -181,7 +182,7 @@ describe("the reply frames on the wire", () => {
 
     const ack = harness.frames.find((f) => f.frame.type === "reply.ack")?.frame as unknown as Record<string, unknown>
     // The plugin was reached and refused, so the DM was not optimistically edited.
-    expect(ack).toMatchObject({ v: 1, ok: false, code: "expired" })
+    expect(ack).toMatchObject({ v: FRAME_VERSION, ok: false, code: "expired" })
     expect(harness.slack.updates).toHaveLength(0)
     const notice = await harness.store.getNotice(ack.noticeId as string)
     expect(notice?.state).toBe("settled")
