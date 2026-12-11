@@ -8,7 +8,7 @@ afterEach(async () => {
   harness = undefined
 })
 
-/** The spec's contract table, and nothing else. */
+/** The spec's contract table through this ticket: `session.end` arrives with ticket 06. */
 const PLUGIN_FRAMES = ["hello", "session", "ask.open", "ask.verdict", "settled", "reply.ack", "pong"]
 const RELAY_FRAMES = ["hello.ok", "ask.answer", "reply", "ping"]
 
