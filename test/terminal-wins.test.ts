@@ -219,6 +219,11 @@ describe("when tool_result never arrives", () => {
       outcome: "unknown",
     })
 
+    const stored = await harness.store.getQuestion("call-missing-res-1")
+    // `answered-terminal` promises rendered answers; a degraded close has none, so
+    // the record must land in the spec's no-answers state instead.
+    expect(stored?.state).toBe("expired")
+
     // A late tool_result after degradation must not emit a duplicate ask.closed or edit.
     handle.deliverResult({
       cancelled: false,
