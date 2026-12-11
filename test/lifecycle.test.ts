@@ -197,3 +197,48 @@ describe("a reconnect inside the window", () => {
     expect(reopen).toMatchObject({ toolCallId: "call-recon-2", channel: post.channel, messageTs: post.ts })
   })
 })
+
+describe("a relay restart", () => {
+  test("rebuilds from the store: buttons keep working and a re-announced questionnaire posts no second message", async () => {
+    harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    harness.openQuestion({ toolCallId: "call-restart-lifecycle-1", questions: singleQuestion })
+    await harness.waitForPosts(1)
+    const post = harness.slack.posts[0]!
+
+    // The fresh relay has empty in-memory maps; only the store remembers.
+    await harness.restartRelay()
+    expect(harness.slack.posts).toHaveLength(1)
+    expect(await harness.store.getQuestion("call-restart-lifecycle-1")).toMatchObject({
+      ts: post.ts,
+      state: "pending",
+    })
+
+    // The reconnect that follows the restart re-announces the questionnaire, and
+    // the new relay must find the message the old one posted rather than make one.
+    await waitUntil(
+      () => harness!.frames.filter((f) => f.frame.type === "ask.open").length === 2,
+      "the questionnaire to be re-announced after the restart",
+    )
+    await Bun.sleep(80)
+    expect(harness.slack.posts).toHaveLength(1)
+
+    // The button on the original message still opens the modal, and the answer
+    // still reaches the pi that asked.
+    const handle = harness.openQuestion({ toolCallId: "call-restart-lifecycle-2", questions: singleQuestion })
+    await harness.waitForPosts(2)
+    await harness.clickAnswer(1)
+    expect(harness.slack.modals).toHaveLength(1)
+    await harness.submitModal({ optionIndex: 1 })
+    await harness.waitForUpdates(1)
+    expect(handle.externalAnswer).toMatchObject({
+      toolCallId: "call-restart-lifecycle-2",
+      answers: [{ questionIndex: 0, optionIndexes: [1] }],
+    })
+    expect(harness.slack.updates[0]!.ts).toBe(harness.slack.posts[1]!.ts)
+    expect(harness.updateTexts()[0]).toContain("Answered in Slack")
+    expect(harness.updateTexts()[0]).toContain("node-postgres")
+  })
+})
