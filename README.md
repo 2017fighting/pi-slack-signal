@@ -8,10 +8,12 @@ asked; when a run settles, the result arrives and a reply in its thread continue
 Pi keeps running on your machine. Slack carries notices and decisions, and never becomes a
 bot that drives the agent.
 
-> **Status: design.** Nothing is implemented yet. The decisions are settled in
+> **Status: in progress.** The first slice is built: the package installs with
+> `pi install git:`, a `tui` session connects to the relay from `PISIG_URL` and
+> `PISIG_TOKEN`, and each settled run posts one DM with its status and final text.
+> Questions and replies are the next tickets; the design is settled in
 > [the spec](.scratch/pi-slack-signal/spec.md) and broken into
-> [nine dependency-ordered tickets](.scratch/pi-slack-signal/issues/); the first is a
-> walking skeleton that installs with `pi install git:` and posts a settlement.
+> [nine dependency-ordered tickets](.scratch/pi-slack-signal/issues/).
 
 ## What it does
 
@@ -23,6 +25,26 @@ bot that drives the agent.
   the message is edited to say which one it was.
 - **A notice.** `agent_settled` becomes one message with the status and the final assistant
   text. A reply in its thread becomes a user message for the same session, exactly once.
+
+## Install
+
+```sh
+pi install git:github.com/2017fighting/pi-slack-signal
+```
+
+No build step: the package declares its extension source under `pi.extensions` and pi
+installs the runtime dependencies itself.
+
+Then point it at a relay. Both variables are needed; with either missing the extension does
+nothing at all, so an installed-but-unconfigured package never changes how pi behaves.
+
+| Variable | Meaning |
+| --- | --- |
+| `PISIG_URL` | The relay's WebSocket URL, `ws://…` or `wss://…` (`/ext` is appended when absent) |
+| `PISIG_TOKEN` | The relay token, sent in the first frame and never in a URL |
+| `PISIG_MACHINE` | The name a notice shows; the hostname by default |
+| `PISIG_NOTICE_CHARS` | The cap on a notice's assistant text, default 2500 |
+| `PISIG_ENABLED` | `false` silences a configured extension for every session |
 
 ## Design
 

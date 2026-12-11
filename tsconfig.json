@@ -1,0 +1,23 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "preserve",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022"],
+    "types": ["bun", "node"],
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "verbatimModuleSyntax": true,
+    "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
+    "paths": {
+      "@pi-slack-signal/core": ["./packages/core/src/index.ts"],
+      "@pi-slack-signal/protocol": ["./packages/protocol/src/index.ts"],
+      "@pi-slack-signal/relay": ["./packages/relay/src/index.ts"],
+      "@pi-slack-signal/extension": ["./packages/extension/src/index.ts"]
+    }
+  },
+  "include": ["packages/*/src/**/*.ts", "test/**/*.ts"]
+}
