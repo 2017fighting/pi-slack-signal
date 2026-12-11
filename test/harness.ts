@@ -179,6 +179,17 @@ export interface Harness {
   dropConnections(): void
   /** Stop the relay and start a fresh one on the same port sharing the same store. */
   restartRelay(): Promise<void>
+  /** Advance the fake Valkey store's TTL clock, driving presence/record expiry without reaching into the store. */
+  advanceStoreClock(ms: number): void
+  /** Query the relay's `/healthz` endpoint directly. */
+  health(): Promise<{ status: number; body: Record<string, unknown> }>
+  /** Wait until `/healthz` counts this many live instances. */
+  waitForInstances(count: number): Promise<void>
+  /**
+   * A second, raw peer on the relay: for a frame this build would never send,
+   * such as an older plugin's v1 frame. Nothing is faked on the relay side.
+   */
+  dialRaw(): Promise<RawSocket>
   waitForPosts(count: number): Promise<void>
   waitForUpdates(count: number): Promise<void>
   waitForEphemerals(count: number): Promise<void>
@@ -209,6 +220,12 @@ export interface SessionRig {
   stop(): void
 }
 
+/** A raw socket to the relay, for driving a frame this build's own plugin would never send. */
+export interface RawSocket {
+  send(frame: unknown): void
+  close(): void
+}
+
 export interface PausedCall {
   /** Resolves once the relay has started the Slack API call. */
   started: Promise<void>
@@ -227,9 +244,9 @@ export interface Slack extends SlackSurface {
   pauseNextPost(): PausedCall
   /**
    * Make the next `postMessage` calls fail the way Slack's API does: a rate
-   * limit (`retryAfterMs`) or a transient 5xx when it is omitted.
+   * limit (`retryAfterMs`), a custom Slack error (`error`), or a transient 5xx.
    */
-  failNextPost(options: { times?: number; retryAfterMs?: number }): void
+  failNextPost(options: { times?: number; retryAfterMs?: number; error?: unknown }): void
   /** How many `postMessage` calls have been attempted, failures included. */
   readonly postAttempts: number
 }
@@ -241,14 +258,8 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
   mkdirSync(agentDir, { recursive: true })
   const logFile = join(agentDir, "pi-slack-signal.log")
 
-  const store = options.storePing === false
-    ? {
-        ...memoryStore(),
-        ping: async () => {
-          throw new Error("valkey unreachable")
-        },
-      }
-    : memoryStore()
+  let storeNow = Date.now()
+  const store = ttlStore(memoryStore(), () => storeNow, options.storePing === false)
   const logLines: LogLine[] = []
   const frames: Array<{ direction: "in" | "out"; frame: { v: number; type: string } }> = []
   const slack = fakeSlack()
@@ -414,6 +425,34 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
         5000,
       )
     },
+    advanceStoreClock: (ms) => {
+      storeNow += ms
+    },
+    waitForInstances: async (count) => {
+      const deadline = Date.now() + 3000
+      while (Date.now() < deadline) {
+        const response = await fetch(new URL("/healthz", relay.url.replace(/^ws/, "http")))
+        const body = (await response.json()) as { instances?: number }
+        if (body.instances === count) return
+        await Bun.sleep(20)
+      }
+      throw new Error(`timed out waiting for ${count} live instance(s)`)
+    },
+    dialRaw: async () => {
+      const socket = new WebSocket(relay.url)
+      await new Promise<void>((resolve, reject) => {
+        socket.addEventListener("open", () => resolve(), { once: true })
+        socket.addEventListener("error", () => reject(new Error("raw socket failed to open")), { once: true })
+      })
+      return {
+        send: (frame) => socket.send(JSON.stringify(frame)),
+        close: () => socket.close(),
+      }
+    },
+    health: async () => {
+      const response = await fetch(new URL("/healthz", relay.url.replace(/^ws/, "http")))
+      return { status: response.status, body: (await response.json()) as Record<string, unknown> }
+    },
     waitForPosts: (count) => waitUntil(() => slack.posts.length >= count, `${count} Slack post(s)`),
     waitForUpdates: (count) => waitUntil(() => slack.updates.length >= count, `${count} Slack update(s)`),
     waitForEphemerals: (count) => waitUntil(() => slack.ephemerals.length >= count, `${count} Slack ephemeral(s)`),
@@ -503,6 +542,7 @@ export function fakeSlack(): Slack {
   let pendingPause: { markStarted: () => void; gate: Promise<void> } | undefined
   let failPosts = 0
   let failRetryAfterMs: number | undefined
+  let failError: unknown
   let postAttempts = 0
   const slack: Slack = {
     posts: [],
@@ -510,9 +550,10 @@ export function fakeSlack(): Slack {
     updates: [],
     modals: [],
     ephemerals: [],
-    failNextPost({ times = 1, retryAfterMs } = {}) {
+    failNextPost({ times = 1, retryAfterMs, error } = {}) {
       failPosts = times
       failRetryAfterMs = retryAfterMs
+      failError = error
     },
     get postAttempts() {
       return postAttempts
@@ -537,6 +578,9 @@ export function fakeSlack(): Slack {
       postAttempts += 1
       if (failPosts > 0) {
         failPosts -= 1
+        if (failError !== undefined) {
+          throw failError
+        }
         if (failRetryAfterMs !== undefined) {
           throw Object.assign(new Error("An API error occurred: ratelimited"), {
             code: "ratelimited",
@@ -993,4 +1037,106 @@ export function findButtons(blocks: unknown): Array<{ action_id?: string; text?:
   }
   walk(blocks)
   return buttons
+}
+
+const PRESENCE_TTL_MS = 90_000
+const RECORD_TTL_MS = 7 * 24 * 60 * 60 * 1000
+const DEDUPE_TTL_MS = 60 * 60 * 1000
+
+/**
+ * Wraps the in-memory store with Valkey's sliding TTLs driven by a test clock,
+ * so expiry and offline states are exercised through the harness boundary.
+ */
+function ttlStore(base: Store, now: () => number, failPing: boolean): Store {
+  const presenceExpires = new Map<string, number>()
+  const dmExpires = new Map<string, number>()
+  const questionExpires = new Map<string, number>()
+  const noticeExpires = new Map<string, number>()
+  const threadExpires = new Map<string, number>()
+  const dedupeExpires = new Map<string, number>()
+
+  const alive = (map: Map<string, number>, key: string): boolean => {
+    const expiresAt = map.get(key)
+    if (expiresAt === undefined) return false
+    if (expiresAt <= now()) {
+      map.delete(key)
+      return false
+    }
+    return true
+  }
+
+  return {
+    async ping() {
+      if (failPing) throw new Error("valkey unreachable")
+      return base.ping()
+    },
+    async putPresence(presence) {
+      await base.putPresence(presence)
+      presenceExpires.set(presence.instanceId, now() + PRESENCE_TTL_MS)
+    },
+    async listPresence() {
+      const all = await base.listPresence()
+      return all.filter((entry) => alive(presenceExpires, entry.instanceId))
+    },
+    async getPresence(instanceId) {
+      if (!alive(presenceExpires, instanceId)) return undefined
+      return base.getPresence(instanceId)
+    },
+    async touchPresence(instanceId, at) {
+      if (!alive(presenceExpires, instanceId)) return
+      await base.touchPresence(instanceId, at)
+      presenceExpires.set(instanceId, now() + PRESENCE_TTL_MS)
+    },
+    async removePresence(instanceId) {
+      presenceExpires.delete(instanceId)
+      return base.removePresence(instanceId)
+    },
+    async getDmChannel(userId) {
+      if (!alive(dmExpires, userId)) return undefined
+      return base.getDmChannel(userId)
+    },
+    async putDmChannel(userId, channelId) {
+      await base.putDmChannel(userId, channelId)
+      dmExpires.set(userId, now() + RECORD_TTL_MS)
+    },
+    async putQuestion(question) {
+      await base.putQuestion(question)
+      const expiresAt = now() + RECORD_TTL_MS
+      questionExpires.set(question.toolCallId, expiresAt)
+      threadExpires.set(`${question.channel}:${question.ts}`, expiresAt)
+    },
+    async getQuestion(toolCallId) {
+      if (!alive(questionExpires, toolCallId)) return undefined
+      return base.getQuestion(toolCallId)
+    },
+    async listQuestions() {
+      const all = await base.listQuestions()
+      return all.filter((entry) => alive(questionExpires, entry.toolCallId))
+    },
+    async putNotice(notice) {
+      await base.putNotice(notice)
+      const expiresAt = now() + RECORD_TTL_MS
+      noticeExpires.set(notice.noticeId, expiresAt)
+      threadExpires.set(`${notice.channel}:${notice.ts}`, expiresAt)
+    },
+    async getNotice(noticeId) {
+      if (!alive(noticeExpires, noticeId)) return undefined
+      return base.getNotice(noticeId)
+    },
+    async consumeNotice(noticeId, reply, at) {
+      if (!alive(noticeExpires, noticeId)) return false
+      const consumed = await base.consumeNotice(noticeId, reply, at)
+      if (consumed) noticeExpires.set(noticeId, now() + RECORD_TTL_MS)
+      return consumed
+    },
+    async getThreadOwner(channel, ts) {
+      if (!alive(threadExpires, `${channel}:${ts}`)) return undefined
+      return base.getThreadOwner(channel, ts)
+    },
+    async claimEvent(eventId) {
+      if (alive(dedupeExpires, eventId)) return false
+      dedupeExpires.set(eventId, now() + DEDUPE_TTL_MS)
+      return true
+    },
+  }
 }

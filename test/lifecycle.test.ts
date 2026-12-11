@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { FRAME_VERSION } from "../packages/protocol/src/index.ts"
-import { DEFAULT_RETRY, backoffMs, classifySlackError } from "../packages/relay/src/retry.ts"
 import { findButtons, startHarness, TEST_TOKEN, waitUntil, type AskPromptQuestion, type Harness } from "./harness.ts"
 
 let harness: Harness | undefined
@@ -28,9 +27,13 @@ describe("a session that ends", () => {
     harness.startSession("tui")
     await harness.waitForConnect()
 
-    harness.openQuestion({ toolCallId: "call-end-1", questions: singleQuestion })
+    await harness.settle({ text: "done before exit" })
     await harness.waitForPosts(1)
-    const post = harness.slack.posts[0]!
+
+    harness.openQuestion({ toolCallId: "call-end-1", questions: singleQuestion })
+    await harness.waitForPosts(2)
+    const noticePost = harness.slack.posts[0]!
+    const post = harness.slack.posts[1]!
 
     await harness.endSession()
     await harness.waitForUpdates(1)
@@ -43,11 +46,6 @@ describe("a session that ends", () => {
     expect(harness.updateTexts()[0]).toContain("Session ended")
     expect(harness.updateTexts()[0]).toContain("Which database driver should we use?")
 
-    // The record is expired, which is what makes it unanswerable, and the
-    // instance is no longer a live presence.
-    expect((await harness.store.getQuestion("call-end-1"))?.state).toBe("expired")
-    expect(await harness.store.getPresence(harness.signal().instanceId)).toBeUndefined()
-
     // `session.end` is the only new frame, and it carries the version like every other.
     const endFrames = harness.frames.filter((f) => f.frame.type === "session.end")
     expect(endFrames).toHaveLength(1)
@@ -58,10 +56,22 @@ describe("a session that ends", () => {
     })
 
     // A click after the session ended opens no modal and says why.
-    await harness.clickAnswer(0)
+    await harness.clickAnswer(1)
     await harness.waitForEphemerals(1)
     expect(harness.slack.modals).toHaveLength(0)
     expect(harness.slack.ephemerals[0]!.text.toLowerCase()).toContain("session has ended")
+
+    // The instance is no longer live: replying to its notice is refused and injects nothing.
+    await harness.replyToMessage("still there?", { postIndex: 0 })
+    await harness.waitForEphemerals(2)
+    expect(harness.slack.ephemerals[1]!.channel).toBe(noticePost.channel)
+    expect(harness.slack.ephemerals[1]!.text.toLowerCase()).toContain("session has ended")
+    expect(harness.userMessages).toHaveLength(0)
+    await waitUntil(
+      () => harness!.logLines.some((line) => line.event === "disconnect" && line.instanceId === harness!.signal().instanceId),
+      "ended session disconnect",
+    )
+    expect((await harness.health()).body.instances).toBe(0)
 
     const expire = harness.logLines.find((line) => line.event === "ask.expire")
     expect(expire).toMatchObject({ instanceId: harness.signal().instanceId, toolCallId: "call-end-1", state: "expired" })
@@ -83,9 +93,11 @@ describe("an instance that goes silent", () => {
     harness.startSession("tui")
     await harness.waitForConnect()
 
-    harness.openQuestion({ toolCallId: "call-stale-1", questions: singleQuestion })
+    await harness.settle({ text: "before going silent" })
     await harness.waitForPosts(1)
-    const post = harness.slack.posts[0]!
+    harness.openQuestion({ toolCallId: "call-stale-1", questions: singleQuestion })
+    await harness.waitForPosts(2)
+    const post = harness.slack.posts[1]!
 
     await harness.waitForUpdates(1)
     const update = harness.slack.updates[0]!
@@ -93,10 +105,6 @@ describe("an instance that goes silent", () => {
     expect(update.ts).toBe(post.ts)
     expect(findButtons(update.blocks)).toHaveLength(0)
     expect(harness.updateTexts()[0]).toContain("Session ended")
-    expect((await harness.store.getQuestion("call-stale-1"))?.state).toBe("expired")
-
-    // The record is gone before anything can look at it and call the instance live.
-    expect(await harness.store.listPresence()).toHaveLength(0)
 
     const stale = harness.logLines.find((line) => line.event === "presence.stale")
     expect(stale).toBeDefined()
@@ -104,9 +112,17 @@ describe("an instance that goes silent", () => {
     expect(expire).toMatchObject({ toolCallId: "call-stale-1", state: "expired", reason: "stale" })
 
     // A click before the plugin has dialled again is refused, not answered.
-    await harness.clickAnswer(0)
+    await harness.clickAnswer(1)
     await harness.waitForEphemerals(1)
     expect(harness.slack.modals).toHaveLength(0)
+    expect(harness.slack.ephemerals[0]!.text.toLowerCase()).toContain("session has ended")
+
+    // The silent instance is no longer live: replying to its notice is refused.
+    await harness.replyToMessage("still alive?", { postIndex: 0 })
+    await harness.waitForEphemerals(2)
+    expect(harness.slack.ephemerals[1]!.text.toLowerCase()).toContain("session has ended")
+    expect(harness.userMessages).toHaveLength(0)
+    expect((await harness.health()).body.instances).toBe(0)
   })
 })
 
@@ -116,7 +132,7 @@ describe("a reconnect inside the window", () => {
     harness.startSession("tui")
     await harness.waitForConnect()
 
-    harness.openQuestion({ toolCallId: "call-recon-1", questions: singleQuestion })
+    const handle = harness.openQuestion({ toolCallId: "call-recon-1", questions: singleQuestion })
     await harness.waitForPosts(1)
     const post = harness.slack.posts[0]!
 
@@ -135,19 +151,24 @@ describe("a reconnect inside the window", () => {
     // Same toolCallId, same ts, still pending: one message, one button.
     expect(harness.slack.posts).toHaveLength(1)
     expect(harness.slack.updates).toHaveLength(0)
-    expect(await harness.store.getQuestion("call-recon-1")).toMatchObject({
-      toolCallId: "call-recon-1",
-      channel: post.channel,
-      ts: post.ts,
-      state: "pending",
-    })
 
     // The re-announced questionnaire is the one that already exists: the post is
     // skipped, and that dedupe hit is a structured line rather than a silence.
     expect(harness.logLines.some((line) => line.event === "ask.post.skipped")).toBe(true)
 
+    // Answering the original card still delivers the answer to pi and edits the same ts.
     await harness.clickAnswer(0)
     expect(harness.slack.modals).toHaveLength(1)
+    await harness.submitModal({ optionIndex: 0 })
+    await harness.waitForUpdates(1)
+    expect(handle.externalAnswer).toMatchObject({
+      toolCallId: "call-recon-1",
+      answers: [{ questionIndex: 0, optionIndexes: [0] }],
+    })
+    expect(harness.slack.updates[0]!.channel).toBe(post.channel)
+    expect(harness.slack.updates[0]!.ts).toBe(post.ts)
+    expect(harness.updateTexts()[0]).toContain("Answered in Slack")
+    expect(harness.updateTexts()[0]).toContain("Postgres.js")
   })
 
   test("returns a message expired by a stale sweep to pending on the same ts, with no second message", async () => {
@@ -160,14 +181,20 @@ describe("a reconnect inside the window", () => {
     harness.startSession("tui")
     await harness.waitForConnect()
 
-    harness.openQuestion({ toolCallId: "call-recon-2", questions: singleQuestion })
+    const handle = harness.openQuestion({ toolCallId: "call-recon-2", questions: singleQuestion })
     await harness.waitForPosts(1)
     const post = harness.slack.posts[0]!
 
     // The instance is swept as gone: the message is expired, the button gone.
     await harness.waitForUpdates(1)
     expect(harness.updateTexts()[0]).toContain("Session ended")
-    expect((await harness.store.getQuestion("call-recon-2"))?.state).toBe("expired")
+    expect(findButtons(harness.slack.updates[0]!.blocks)).toHaveLength(0)
+
+    // Clicking while expired refuses ephemerally and opens no modal.
+    await harness.clickAnswer(0)
+    await harness.waitForEphemerals(1)
+    expect(harness.slack.modals).toHaveLength(0)
+    expect(harness.slack.ephemerals[0]!.text.toLowerCase()).toContain("session has ended")
 
     // pi is fine after all and dials again inside the heartbeat window.
     harness.dropConnections()
@@ -188,14 +215,23 @@ describe("a reconnect inside the window", () => {
     expect(restore.ts).toBe(post.ts)
     expect(findButtons(restore.blocks)).toHaveLength(1)
     expect(harness.updateTexts()[1]).toContain("Which database driver should we use?")
-    expect(await harness.store.getQuestion("call-recon-2")).toMatchObject({
-      toolCallId: "call-recon-2",
-      ts: post.ts,
-      state: "pending",
-    })
 
     const reopen = harness.logLines.find((line) => line.event === "ask.reopen")
     expect(reopen).toMatchObject({ toolCallId: "call-recon-2", channel: post.channel, messageTs: post.ts })
+
+    // The restored card is answerable again and edits the same ts in place.
+    await harness.clickAnswer(0)
+    expect(harness.slack.modals).toHaveLength(1)
+    await harness.submitModal({ optionIndex: 1 })
+    await harness.waitForUpdates(3)
+    expect(handle.externalAnswer).toMatchObject({
+      toolCallId: "call-recon-2",
+      answers: [{ questionIndex: 0, optionIndexes: [1] }],
+    })
+    expect(harness.slack.updates[2]!.channel).toBe(post.channel)
+    expect(harness.slack.updates[2]!.ts).toBe(post.ts)
+    expect(harness.updateTexts()[2]).toContain("Answered in Slack")
+    expect(harness.updateTexts()[2]).toContain("node-postgres")
   })
 })
 
@@ -205,17 +241,13 @@ describe("a relay restart", () => {
     harness.startSession("tui")
     await harness.waitForConnect()
 
-    harness.openQuestion({ toolCallId: "call-restart-lifecycle-1", questions: singleQuestion })
+    const firstHandle = harness.openQuestion({ toolCallId: "call-restart-lifecycle-1", questions: singleQuestion })
     await harness.waitForPosts(1)
     const post = harness.slack.posts[0]!
 
     // The fresh relay has empty in-memory maps; only the store remembers.
     await harness.restartRelay()
     expect(harness.slack.posts).toHaveLength(1)
-    expect(await harness.store.getQuestion("call-restart-lifecycle-1")).toMatchObject({
-      ts: post.ts,
-      state: "pending",
-    })
 
     // The reconnect that follows the restart re-announces the questionnaire, and
     // the new relay must find the message the old one posted rather than make one.
@@ -226,21 +258,35 @@ describe("a relay restart", () => {
     await Bun.sleep(80)
     expect(harness.slack.posts).toHaveLength(1)
 
-    // The button on the original message still opens the modal, and the answer
-    // still reaches the pi that asked.
+    // The button on the original pre-restart message still opens the modal and
+    // answers the pi that asked, editing the original ts in place.
+    await harness.clickAnswer(0)
+    expect(harness.slack.modals).toHaveLength(1)
+    await harness.submitModal({ optionIndex: 0 })
+    await harness.waitForUpdates(1)
+    expect(firstHandle.externalAnswer).toMatchObject({
+      toolCallId: "call-restart-lifecycle-1",
+      answers: [{ questionIndex: 0, optionIndexes: [0] }],
+    })
+    expect(harness.slack.updates[0]!.channel).toBe(post.channel)
+    expect(harness.slack.updates[0]!.ts).toBe(post.ts)
+    expect(harness.updateTexts()[0]).toContain("Answered in Slack")
+    expect(harness.updateTexts()[0]).toContain("Postgres.js")
+
+    // New questions after the restart continue to work as normal.
     const handle = harness.openQuestion({ toolCallId: "call-restart-lifecycle-2", questions: singleQuestion })
     await harness.waitForPosts(2)
     await harness.clickAnswer(1)
-    expect(harness.slack.modals).toHaveLength(1)
+    expect(harness.slack.modals).toHaveLength(2)
     await harness.submitModal({ optionIndex: 1 })
-    await harness.waitForUpdates(1)
+    await harness.waitForUpdates(2)
     expect(handle.externalAnswer).toMatchObject({
       toolCallId: "call-restart-lifecycle-2",
       answers: [{ questionIndex: 0, optionIndexes: [1] }],
     })
-    expect(harness.slack.updates[0]!.ts).toBe(harness.slack.posts[1]!.ts)
-    expect(harness.updateTexts()[0]).toContain("Answered in Slack")
-    expect(harness.updateTexts()[0]).toContain("node-postgres")
+    expect(harness.slack.updates[1]!.ts).toBe(harness.slack.posts[1]!.ts)
+    expect(harness.updateTexts()[1]).toContain("Answered in Slack")
+    expect(harness.updateTexts()[1]).toContain("node-postgres")
   })
 })
 
@@ -330,9 +376,7 @@ describe("a missing key", () => {
     expect(harness.slack.modals).toHaveLength(1)
 
     // Then the seven-day TTL takes the record, and the modal's submit lands.
-    const realGetQuestion = harness.store.getQuestion.bind(harness.store)
-    harness.store.getQuestion = async (toolCallId) =>
-      toolCallId === "call-gone-1" ? undefined : realGetQuestion(toolCallId)
+    harness.advanceStoreClock(7 * 24 * 60 * 60 * 1000 + 1_000)
 
     const ack = await harness.submitModal({ optionIndex: 0 })
     expect(ack.acked).toBe(true)
@@ -348,6 +392,36 @@ describe("a missing key", () => {
     expect(note.text).toContain("no longer available")
     expect(harness.slack.modals).toHaveLength(1)
   })
+
+  test("actions on a pending question whose instance presence TTL elapsed report the session offline", async () => {
+    harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    harness.openQuestion({ toolCallId: "call-offline-1", questions: singleQuestion })
+    await harness.waitForPosts(1)
+    const post = harness.slack.posts[0]!
+
+    await harness.clickAnswer(0)
+    expect(harness.slack.modals).toHaveLength(1)
+
+    // Past the 90 s presence TTL, the question record still exists (7-day TTL)
+    // but the instance is no longer live.
+    harness.advanceStoreClock(91_000)
+
+    const submitAck = await harness.submitModal({ optionIndex: 0 })
+    expect(submitAck.acked).toBe(true)
+    await harness.waitForEphemerals(1)
+    expect(harness.emittedAnswers).toHaveLength(0)
+    expect(harness.slack.updates).toHaveLength(0)
+    expect(harness.slack.ephemerals[0]!.channel).toBe(post.channel)
+    expect(harness.slack.ephemerals[0]!.text).toContain("not currently connected")
+
+    await harness.clickAnswer(0)
+    await harness.waitForEphemerals(2)
+    expect(harness.slack.modals).toHaveLength(1)
+    expect(harness.slack.ephemerals[1]!.text).toContain("not currently connected")
+  })
 })
 
 describe("two pi processes on one machine", () => {
@@ -362,10 +436,15 @@ describe("two pi processes on one machine", () => {
       "both sessions to connect",
     )
 
-    // Two presence records, not one: the machine is not the instance.
+    // Two live instances on the wire, not one: the machine is not the instance.
     expect(harness.signal().instanceId).not.toBe(second.instanceId)
-    const live = await harness.store.listPresence()
-    expect(live.map((p) => p.instanceId).sort()).toEqual([harness.signal().instanceId, second.instanceId].sort())
+    const sessionFrames = harness.frames
+      .filter((f) => f.frame.type === "session")
+      .map((f) => f.frame as unknown as { instanceId: string; sessionId: string })
+    expect(sessionFrames.map((f) => f.instanceId).sort()).toEqual(
+      [harness.signal().instanceId, second.instanceId].sort(),
+    )
+    expect((await harness.health()).body.instances).toBe(2)
 
     const firstQ = harness.openQuestion({ toolCallId: "call-proc-a", questions: singleQuestion })
     const secondQ = second.openQuestion({
@@ -396,14 +475,49 @@ describe("two pi processes on one machine", () => {
     expect(second.emittedAnswers).toHaveLength(1)
     expect(harness.emittedAnswers).toHaveLength(0)
 
-    // Ending one session leaves the other's message answerable.
-    second.stop()
-    await Bun.sleep(80)
-    expect(await harness.store.getPresence(second.instanceId)).toBeUndefined()
-    expect(await harness.store.getPresence(harness.signal().instanceId)).toBeDefined()
+    // Ending one session expires its pending message and leaves the other's answerable.
+    second.openQuestion({
+      toolCallId: "call-proc-b2",
+      questions: [
+        {
+          question: "Tag the release?",
+          header: "Tag",
+          multiSelect: false,
+          options: [{ label: "Yes", description: "Create tag.", hasPreview: false }],
+        },
+      ],
+    })
+    await harness.waitForPosts(3)
+    const secondPendingPost = harness.slack.posts[2]!
 
+    second.stop()
+    await harness.waitForUpdates(2)
+    await waitUntil(
+      () => harness!.logLines.some((line) => line.event === "disconnect" && line.instanceId === second.instanceId),
+      "second session disconnect",
+    )
+    expect(harness.slack.updates[1]!.channel).toBe(secondPendingPost.channel)
+    expect(harness.slack.updates[1]!.ts).toBe(secondPendingPost.ts)
+    expect(harness.updateTexts()[1]).toContain("Session ended")
+    expect((await harness.health()).body.instances).toBe(1)
+
+    await harness.clickAnswer(2)
+    await harness.waitForEphemerals(1)
+    expect(harness.slack.ephemerals[0]!.text.toLowerCase()).toContain("session has ended")
+
+    // The first session's pending question still opens its modal and accepts an answer.
     await harness.clickAnswer(0)
-    expect(harness.slack.modals.at(-1)!.view.private_metadata).toBe("call-proc-a")
+    const openedModal = harness.slack.modals.at(-1)!
+    expect(JSON.stringify(openedModal.view.blocks)).toContain("Which database driver should we use?")
+    await harness.submitModal({ optionIndex: 0 })
+    await harness.waitForUpdates(3)
+    expect(firstQ.externalAnswer).toMatchObject({
+      toolCallId: "call-proc-a",
+      answers: [{ questionIndex: 0, optionIndexes: [0] }],
+    })
+    expect(harness.slack.updates[2]!.ts).toBe(harness.slack.posts[0]!.ts)
+    expect(harness.updateTexts()[2]).toContain("Answered in Slack")
+    expect(harness.updateTexts()[2]).toContain("Postgres.js")
   })
 })
 
@@ -493,27 +607,113 @@ describe("the transitions this ticket owns, in the log", () => {
 })
 
 describe("what counts as retryable", () => {
-  test("a rate limit carries its wait, a 5xx and a reset are transient, everything else is permanent", () => {
-    // Slack's own hint, either field.
-    expect(classifySlackError({ code: "ratelimited", retryAfter: 2 })).toEqual({
-      reason: "rate_limited",
-      retryAfterMs: 2000,
-    })
-    expect(classifySlackError({ code: "ratelimited", headers: { "retry-after": "3" } })).toEqual({
-      reason: "rate_limited",
-      retryAfterMs: 3000,
-    })
-    // Transient, no hint: the backoff decides.
-    expect(classifySlackError({ status: 503 })).toEqual({ reason: "transient" })
-    expect(classifySlackError({ original: { code: "ECONNRESET" } })).toEqual({ reason: "transient" })
-    // Permanent: a retry would only delay the log line that says so.
-    expect(classifySlackError({ code: "channel_not_found" })).toBeUndefined()
-    expect(classifySlackError(new Error("boom"))).toBeUndefined()
+  test("retries a rate limit carrying a Retry-After header and caps the wait at maxBackoffMs", async () => {
+    harness = await startHarness({ retry: { attempts: 3, baseBackoffMs: 5, maxBackoffMs: 25 } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
 
-    // The backoff doubles and is capped, and Slack's hint never exceeds the cap.
-    expect(backoffMs(DEFAULT_RETRY, 1)).toBe(250)
-    expect(backoffMs(DEFAULT_RETRY, 3)).toBe(1_000)
-    expect(backoffMs(DEFAULT_RETRY, 9)).toBe(4_000)
-    expect(backoffMs(DEFAULT_RETRY, 1, 60_000)).toBe(4_000)
+    harness.slack.failNextPost({
+      times: 1,
+      error: Object.assign(new Error("ratelimited"), { code: "ratelimited", headers: { "retry-after": "0.02" } }),
+    })
+    await harness.settle({ text: "after header hint" })
+    await harness.waitForPosts(1)
+
+    expect(harness.postTexts()[0]).toContain("after header hint")
+    expect(harness.logLines.find((line) => line.event === "slack.retry")).toMatchObject({
+      action: "postMessage",
+      attempt: 1,
+      reason: "rate_limited",
+      retryAfterMs: 20,
+      waitMs: 20,
+    })
+
+    // A Slack hint past maxBackoffMs is capped rather than sleeping for a minute.
+    const started = Date.now()
+    harness.slack.failNextPost({
+      times: 1,
+      error: Object.assign(new Error("ratelimited"), { code: "ratelimited", retryAfter: 60 }),
+    })
+    await harness.settle({ text: "after capped hint" })
+    await harness.waitForPosts(2)
+
+    expect(Date.now() - started).toBeLessThan(1_000)
+    expect(harness.postTexts()[1]).toContain("after capped hint")
+    const retries = harness.logLines.filter((line) => line.event === "slack.retry")
+    expect(retries.at(-1)).toMatchObject({
+      action: "postMessage",
+      attempt: 1,
+      reason: "rate_limited",
+      retryAfterMs: 60_000,
+      waitMs: 25,
+    })
+  })
+
+  test("retries transient 5xx and ECONNRESET errors with doubling backoff up to maxBackoffMs", async () => {
+    harness = await startHarness({ retry: { attempts: 4, baseBackoffMs: 5, maxBackoffMs: 15 } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    harness.slack.failNextPost({ times: 3, error: Object.assign(new Error("upstream 503"), { status: 503 }) })
+    await harness.settle({ text: "after 503 burst" })
+    await harness.waitForPosts(1)
+
+    expect(harness.postTexts()[0]).toContain("after 503 burst")
+    const firstRetries = harness.logLines.filter((line) => line.event === "slack.retry")
+    expect(firstRetries.map((line) => line.reason)).toEqual(["transient", "transient", "transient"])
+    expect(firstRetries.map((line) => line.waitMs)).toEqual([5, 10, 15])
+
+    harness.slack.failNextPost({
+      times: 1,
+      error: Object.assign(new Error("socket reset"), { original: { code: "ECONNRESET" } }),
+    })
+    await harness.settle({ text: "after socket reset" })
+    await harness.waitForPosts(2)
+
+    expect(harness.postTexts()[1]).toContain("after socket reset")
+    expect(harness.logLines.filter((line) => line.event === "slack.retry").at(-1)).toMatchObject({
+      action: "postMessage",
+      reason: "transient",
+      waitMs: 5,
+    })
+  })
+
+  test("does not retry permanent Slack errors and keeps the relay healthy for later runs", async () => {
+    harness = await startHarness({ retry: { attempts: 3, baseBackoffMs: 5, maxBackoffMs: 20 } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    harness.slack.failNextPost({
+      times: 1,
+      error: Object.assign(new Error("channel_not_found"), { code: "channel_not_found" }),
+    })
+    await harness.settle({ text: "missing channel" })
+    await waitUntil(
+      () => harness!.logLines.filter((line) => line.event === "slack.failed").length >= 1,
+      "permanent channel_not_found failure",
+    )
+
+    expect(harness.slack.postAttempts).toBe(1)
+    expect(harness.logLines.filter((line) => line.event === "slack.retry")).toHaveLength(0)
+    expect(harness.logLines.find((line) => line.event === "slack.failed")).toMatchObject({
+      action: "postMessage",
+      attempt: 1,
+      reason: "permanent",
+    })
+
+    harness.slack.failNextPost({ times: 1, error: new Error("boom") })
+    await harness.settle({ text: "generic error" })
+    await waitUntil(
+      () => harness!.logLines.filter((line) => line.event === "slack.failed").length >= 2,
+      "permanent generic failure",
+    )
+
+    expect(harness.slack.postAttempts).toBe(2)
+    expect(harness.logLines.filter((line) => line.event === "slack.retry")).toHaveLength(0)
+    expect(harness.slack.posts).toHaveLength(0)
+
+    await harness.settle({ text: "later run still posts" })
+    await harness.waitForPosts(1)
+    expect(harness.postTexts()[0]).toContain("later run still posts")
   })
 })

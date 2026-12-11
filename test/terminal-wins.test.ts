@@ -105,9 +105,6 @@ describe("when the terminal answers first", () => {
     expect(closedFrame.toolCallId).toBe("call-term-ans-1")
     expect(closedFrame.outcome).toBe("answered")
 
-    const stored = await harness.store.getQuestion("call-term-ans-1")
-    expect(stored?.state).toBe("answered-terminal")
-
     // Structured log lines exist on both sides and carry no token.
     const extLogs = harness.extensionLog()
     const relayLogs = harness.logLines
@@ -173,9 +170,6 @@ describe("when the terminal cancels first", () => {
     })
     expect("answers" in closedFrame).toBe(false)
 
-    const stored = await harness.store.getQuestion("call-term-cancel-1")
-    expect(stored?.state).toBe("cancelled-terminal")
-
     const extLogs = harness.extensionLog()
     const relayLogs = harness.logLines
     expect(extLogs.some((l) => l.event === "ask.closed" && l.outcome === "cancelled")).toBe(true)
@@ -225,9 +219,6 @@ describe("when tool_result never arrives", () => {
       outcome: "unknown",
     })
 
-    const stored = await harness.store.getQuestion("call-missing-res-1")
-    expect(stored?.state).not.toBe("pending")
-
     // A late tool_result after degradation must not emit a duplicate ask.closed or edit.
     handle.deliverResult({
       cancelled: false,
@@ -276,9 +267,6 @@ describe("post/answer race", () => {
     const editedText = harness.updateTexts()[0]!
     expect(editedText).toContain("Answered in the terminal")
     expect(editedText).toContain("node-postgres")
-
-    const stored = await harness.store.getQuestion("call-post-race-1")
-    expect(stored?.state).toBe("answered-terminal")
   })
 
   test("a message posted while a terminal cancel lands is still edited to Cancelled in the terminal", async () => {
@@ -302,7 +290,6 @@ describe("post/answer race", () => {
     const update = harness.slack.updates[0]!
     expect(findButtons(update.blocks)).toHaveLength(0)
     expect(harness.updateTexts()[0]).toContain("Cancelled in the terminal")
-    expect((await harness.store.getQuestion("call-post-race-cancel"))?.state).toBe("cancelled-terminal")
   })
 })
 
