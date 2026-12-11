@@ -84,7 +84,7 @@ restart loses neither. A DM `message` event is handled as follows:
 | Not a thread reply (a loose DM) | `reply.ignored`, no Slack call |
 | A reply under a question message | `reply.refused`, ephemeral: answers travel through the modal |
 | The notice already took its one reply | `reply.refused`, ephemeral "already continued" |
-| The notice's instance is not live | `reply.refused`, ephemeral `pi is running — this notice has expired` |
+| The notice's instance is not live | `reply.refused`, ephemeral `this pi session has ended — this notice has expired` |
 | Otherwise | a `reply` frame to the plugin; the message moves only on its `reply.ack` |
 
 The plugin owns the gate because it is the only side that knows whether this session is still
