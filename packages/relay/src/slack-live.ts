@@ -105,15 +105,18 @@ export async function handleSocketModeEvent(
   const eventId = typeof envelope.event_id === "string" ? envelope.event_id : undefined
   const payload = envelope.event
   if (!payload) return
-  const user = typeof payload.user === "string" ? payload.user : undefined
-  if (user !== options.allowedUserId) {
-    options.logger.warn("slack.not_allowed", { user: user ?? "(none)" })
+  // Read the envelope before asking who sent it: a bot post or an edit is not a
+  // message at all, and the allowlist check turned it into a warning the
+  // runbook never describes.
+  const message = readMessageEvent(payload, eventId)
+  if (!message) return
+  if (message.userId !== options.allowedUserId) {
+    options.logger.warn("slack.not_allowed", { user: message.userId })
     return
   }
-  // The event id travels with the message: the relay dedupes it against the
+  // The event id travelled with the message: the relay dedupes it against the
   // store, so a restart or a second relay copy cannot handle it twice.
-  const message = readMessageEvent(payload, eventId)
-  if (message) await options.onMessage?.(message)
+  await options.onMessage?.(message)
 }
 
 export function createLiveSlack(options: LiveSlackOptions): LiveSlack {
