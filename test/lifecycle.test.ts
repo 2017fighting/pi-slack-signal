@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { FRAME_VERSION } from "../packages/protocol/src/index.ts"
+import { DEFAULT_RETRY, backoffMs, classifySlackError } from "../packages/relay/src/retry.ts"
 import { findButtons, startHarness, TEST_TOKEN, waitUntil, type AskPromptQuestion, type Harness } from "./harness.ts"
 
 let harness: Harness | undefined
@@ -450,5 +451,31 @@ describe("the transitions this ticket owns, in the log", () => {
       expect(typeof line.event).toBe("string")
     }
     expect(JSON.stringify([...h.logLines, ...h.extensionLog()])).not.toContain(TEST_TOKEN)
+  })
+})
+
+describe("what counts as retryable", () => {
+  test("a rate limit carries its wait, a 5xx and a reset are transient, everything else is permanent", () => {
+    // Slack's own hint, either field.
+    expect(classifySlackError({ code: "ratelimited", retryAfter: 2 })).toEqual({
+      reason: "rate_limited",
+      retryAfterMs: 2000,
+    })
+    expect(classifySlackError({ code: "ratelimited", headers: { "retry-after": "3" } })).toEqual({
+      reason: "rate_limited",
+      retryAfterMs: 3000,
+    })
+    // Transient, no hint: the backoff decides.
+    expect(classifySlackError({ status: 503 })).toEqual({ reason: "transient" })
+    expect(classifySlackError({ original: { code: "ECONNRESET" } })).toEqual({ reason: "transient" })
+    // Permanent: a retry would only delay the log line that says so.
+    expect(classifySlackError({ code: "channel_not_found" })).toBeUndefined()
+    expect(classifySlackError(new Error("boom"))).toBeUndefined()
+
+    // The backoff doubles and is capped, and Slack's hint never exceeds the cap.
+    expect(backoffMs(DEFAULT_RETRY, 1)).toBe(250)
+    expect(backoffMs(DEFAULT_RETRY, 3)).toBe(1_000)
+    expect(backoffMs(DEFAULT_RETRY, 9)).toBe(4_000)
+    expect(backoffMs(DEFAULT_RETRY, 1, 60_000)).toBe(4_000)
   })
 })
