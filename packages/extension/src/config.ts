@@ -12,8 +12,14 @@ export interface SignalConfig {
   token: string
 }
 
+/**
+ * Where the pair came from, so `/signal:status` can say which source won. Each
+ * value is read on its own, so one from each is a real, supported state.
+ */
+export type ConfigSource = "environment" | "file" | "mixed"
+
 export type ConfigState =
-  | { kind: "configured"; config: SignalConfig }
+  | { kind: "configured"; config: SignalConfig; source: ConfigSource; file?: string }
   /**
    * Nothing is mirrored and nothing is shown. `reason` is what a later status
    * command reports, so "silent" and "broken" never look the same.
@@ -23,16 +29,56 @@ export type ConfigState =
 export type Environment = Record<string, string | undefined>
 
 /**
+ * The file that supplies what the environment does not. `PISIG_CONFIG` names
+ * it; otherwise it is `pi-slack-signal.json` beside the extension's own state
+ * file, which is `$PI_CODING_AGENT_DIR` (or `~/.pi/agent`) unless overridden.
+ */
+export function configFile(env: Environment = process.env): string {
+  const override = env.PISIG_CONFIG?.trim()
+  if (override) return override
+  const state = stateFile(env)
+  return `${dirname(state)}/pi-slack-signal.json`
+}
+
+/** The file's pair, or `undefined` when there is no readable file with both. */
+function readConfigFile(path: string): Partial<SignalConfig> | undefined {
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>
+    if (!parsed || typeof parsed !== "object") return undefined
+    return {
+      ...(typeof parsed.url === "string" ? { url: parsed.url } : {}),
+      ...(typeof parsed.token === "string" ? { token: parsed.token } : {}),
+    }
+  } catch {
+    // No file, or one this build cannot read: the environment is all there is.
+    return undefined
+  }
+}
+
+/**
  * A missing pair disables the bridge silently: the user story is that an
- * installed-but-unconfigured package never changes how pi behaves.
+ * installed-but-unconfigured package never changes how pi behaves. Each value
+ * is read from the environment first and from the config file second, so one
+ * variable can be overridden without losing the other.
  */
 export function readConfig(env: Environment = process.env): ConfigState {
-  const url = env.PISIG_URL?.trim()
-  const token = env.PISIG_TOKEN?.trim()
+  const path = configFile(env)
+  const file = readConfigFile(path)
+  const envUrl = env.PISIG_URL?.trim()
+  const envToken = env.PISIG_TOKEN?.trim()
+  const url = envUrl || file?.url?.trim()
+  const token = envToken || file?.token?.trim()
+  // Each value knows where it came from; the pair is reported as whichever
+  // source both came from, and as mixed when one came from each.
+  const urlFrom: ConfigSource = envUrl ? "environment" : "file"
+  const tokenFrom: ConfigSource = envToken ? "environment" : "file"
+  const source: ConfigSource = urlFrom === tokenFrom ? urlFrom : "mixed"
 
-  if (!url && !token) return { kind: "unconfigured", reason: "PISIG_URL and PISIG_TOKEN are not set" }
-  if (!url) return { kind: "unconfigured", reason: "PISIG_URL is not set" }
-  if (!token) return { kind: "unconfigured", reason: "PISIG_TOKEN is not set" }
+  if (!url && !token) {
+    return { kind: "unconfigured", reason: `PISIG_URL and PISIG_TOKEN are not set, and ${path} has neither` }
+  }
+  if (!url) return { kind: "unconfigured", reason: `PISIG_URL is not set, and ${path} has no url` }
+  if (!token) return { kind: "unconfigured", reason: `PISIG_TOKEN is not set, and ${path} has no token` }
 
   let parsed: URL
   try {
@@ -44,7 +90,7 @@ export function readConfig(env: Environment = process.env): ConfigState {
     return { kind: "unconfigured", reason: `PISIG_URL must be ws:// or wss:// (got ${parsed.protocol})` }
   }
 
-  return { kind: "configured", config: { url, token } }
+  return { kind: "configured", config: { url, token }, source, file: path }
 }
 
 /** The relay's socket path, unless the URL already names one. */

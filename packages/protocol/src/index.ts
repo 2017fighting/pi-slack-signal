@@ -2,14 +2,14 @@
  * The wire contract the spec's table names, append-only.
  *
  * Every frame carries `v`. The version names the frame *shape*: 2 adds an
- * optional `preview` body to an ask option, which is the whole of the change
- * ticket 04 needed, and no frame type was added for it. A reader accepts every
- * version from `MIN_FRAME_VERSION` up to `FRAME_VERSION`, because an older
- * frame is a valid subset of the newer shape (append-only); a peer speaking a
- * higher version than this build is refused at `hello` rather than
- * half-understood.
+ * optional `preview` body to an ask option, which was the whole of the change
+ * ticket 04 needed and added no frame type; 3 adds the relay's `revoked` frame,
+ * which is a new type and therefore a new shape. A reader accepts every version
+ * from `MIN_FRAME_VERSION` up to `FRAME_VERSION`, because an older frame is a
+ * valid subset of the newer shape (append-only); a peer speaking a higher
+ * version than this build is refused at `hello` rather than half-understood.
  */
-export const FRAME_VERSION = 2
+export const FRAME_VERSION = 3
 /** The oldest frame shape this build still reads. */
 export const MIN_FRAME_VERSION = 1
 
@@ -207,6 +207,23 @@ export interface PongFrame extends FrameBase {
   at: number
 }
 
+/**
+ * Relay -> plugin: the relay will no longer accept this instance's frames, so
+ * the plugin stops mirroring for the rest of the session. `reason` is the
+ * operator-facing word `/signal:status` repeats.
+ */
+export interface RevokedFrame extends FrameBase {
+  type: "revoked"
+  instanceId: string
+  reason: RevokedReason
+}
+
+/**
+ * Why the relay revoked a token. `token_rotated` is the operator rotation of
+ * `PISIG_TOKEN`; `unauthorized` is a token the relay never accepted.
+ */
+export type RevokedReason = "token_rotated" | "unauthorized"
+
 /** Frames a plugin may send. */
 export type PluginFrame =
   | HelloFrame
@@ -220,7 +237,7 @@ export type PluginFrame =
   | PongFrame
 
 /** Frames a relay may send. */
-export type RelayFrame = HelloOkFrame | AskAnswerFrame | ReplyFrame | PingFrame
+export type RelayFrame = HelloOkFrame | AskAnswerFrame | ReplyFrame | PingFrame | RevokedFrame
 
 export type AnyFrame = PluginFrame | RelayFrame
 
@@ -235,7 +252,8 @@ const PLUGIN_TYPES = new Set([
   "session.end",
   "pong",
 ])
-const RELAY_TYPES = new Set(["hello.ok", "ask.answer", "reply", "ping"])
+const RELAY_TYPES = new Set(["hello.ok", "ask.answer", "reply", "ping", "revoked"])
+const REVOKED_REASONS = new Set<RevokedReason>(["token_rotated", "unauthorized"])
 const VERDICT_CODES = new Set<AskVerdictCode>(["not_found", "invalid_payload", "invalid_answer", "unsupported_host"])
 const CLOSED_OUTCOMES = new Set<AskClosedOutcome>(["answered", "cancelled", "unknown"])
 const REPLY_ACK_CODES = new Set<ReplyAckCode>(["consumed", "expired", "not_found"])
@@ -411,6 +429,10 @@ export function decodeRelayFrame(raw: string): RelayFrame | undefined {
       return parsed as unknown as ReplyFrame
     case "ping":
       return typeof parsed.at === "number" ? (parsed as unknown as PingFrame) : undefined
+    case "revoked":
+      if (!isString(parsed.instanceId) || !isString(parsed.reason)) return undefined
+      if (!REVOKED_REASONS.has(parsed.reason as RevokedReason)) return undefined
+      return parsed as unknown as RevokedFrame
     default:
       return undefined
   }

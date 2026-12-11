@@ -46,6 +46,9 @@ export function valkeyStore(options: { url: string; db?: number; keyPrefix?: str
   const eventKey = (eventId: string): string => `${prefix}dedupe:${eventId}`
 
   return {
+    async ping() {
+      await redis.ping()
+    },
     async putPresence(presence) {
       await redis.set(presenceKey(presence.instanceId), JSON.stringify(presence), "EX", PRESENCE_TTL_SECONDS)
     },

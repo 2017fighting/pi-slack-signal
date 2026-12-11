@@ -9,11 +9,11 @@ Pi keeps running on your machine. Slack carries notices and decisions, and never
 bot that drives the agent.
 
 > **Status: in progress.** The package installs with `pi install git:`, a `tui` session
-> connects to the relay from `PISIG_URL` and `PISIG_TOKEN`, each settled run posts one DM
-> with its status and final text, a pending question is answerable from Slack, and a reply
-> in a notice's thread continues the run. Full questionnaire fidelity and lifecycle
-> resilience are the next tickets; the design is settled in
-> [the spec](.scratch/pi-slack-signal/spec.md) and broken into
+> connects to the relay from `PISIG_URL` and `PISIG_TOKEN` (or a config file), each settled
+> run posts one DM with its status and final text, a pending question arrives with the whole
+> questionnaire and is answered from Slack, a reply in a notice's thread continues the run,
+> and an operator has a status command, a health endpoint and a runbook. The design is
+> settled in [the spec](.scratch/pi-slack-signal/spec.md) and broken into
 > [nine dependency-ordered tickets](.scratch/pi-slack-signal/issues/).
 
 ## What it does
@@ -39,16 +39,33 @@ pi install git:github.com/2017fighting/pi-slack-signal
 No build step: the package declares its extension source under `pi.extensions` and pi
 installs the runtime dependencies itself.
 
-Then point it at a relay. Both variables are needed; with either missing the extension does
-nothing at all, so an installed-but-unconfigured package never changes how pi behaves.
+Then point it at a relay. Both values are needed; with either missing the extension does
+nothing at all, so an installed-but-unconfigured package never changes how pi behaves. The
+environment wins over a JSON file for machines where you cannot set variables — see
+[configuring the pi side](docs/configuration.md) for the file's path and every variable.
 
 | Variable | Meaning |
 | --- | --- |
 | `PISIG_URL` | The relay's WebSocket URL, `ws://…` or `wss://…` (`/ext` is appended when absent) |
 | `PISIG_TOKEN` | The relay token, sent in the first frame and never in a URL |
 | `PISIG_MACHINE` | The name a notice shows; the hostname by default |
+| `PISIG_DELAY_SECONDS` | How long a question stays open in the terminal before mirroring, default 30 |
 | `PISIG_NOTICE_CHARS` | The cap on a notice's assistant text, default 2500 |
-| `PISIG_ENABLED` | `false` silences a configured extension for every session |
+| `PISIG_ENABLED` | `false` starts every session with mirroring off; `/signal:on` restores it |
+
+## Operating it
+
+| Command | Effect |
+| --- | --- |
+| `/signal:off` | Stop mirroring for this session; its pending questions are marked session ended |
+| `/signal:on` | Restore mirroring for this session |
+| `/signal:status` | Configured, connected, the relay with its token redacted, machine, instance and session ids, and the last frame acknowledged |
+
+An operator who has to debug a missing message starts at
+[the runbook](docs/runbook.md), which walks socket → session → post → Slack API. The Slack
+app, its manifest and scopes, and how to rotate the tokens are in
+[the Slack app page](docs/slack-app.md). The relay's environment, frames, `/healthz` and logs
+are in [running the relay](docs/relay.md).
 
 ## Design
 
@@ -69,6 +86,7 @@ gesture: Slack has no way to hand the agent a run without an answer.
 
 ## Repository
 
+- [`docs/`](docs/) — configuring pi, the Slack app, running the relay, and the runbook
 - [`.scratch/pi-slack-signal/spec.md`](.scratch/pi-slack-signal/spec.md) — problem, solution,
   user stories, implementation and testing decisions
 - [`.scratch/pi-slack-signal/issues/`](.scratch/pi-slack-signal/issues/) — nine tracer-bullet

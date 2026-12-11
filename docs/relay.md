@@ -15,21 +15,45 @@ over Socket Mode.
 | `VALKEY_URL` | yes | The shared Valkey |
 | `VALKEY_DB` | no | Defaults to `4`; 1–3 belong to other apps in this cluster |
 | `PORT` | no | Defaults to `7777` |
+| `PISIG_REVOKED_TOKENS` | no | Comma-separated tokens an operator rotated away; a plugin still presenting one is told `revoked` |
 
 ```sh
 bun run packages/relay/src/main.ts
 ```
 
 The plugin's socket is the relay's only inbound path. A bad token is refused with close code
-`4401` and logged as `auth.rejected`; an unknown frame is refused with `4406`.
+`4401` and logged as `auth.rejected`; a token an operator rotated away gets a `revoked` frame
+first and is logged as `auth.revoked`; an unknown frame is refused with `4406`.
+
+## Health
+
+`GET /healthz` is the probe a platform watches. It answers without contacting Slack, so a
+Slack outage does not look like a dead process, and it answers before the first plugin
+connects:
+
+```json
+{ "status": "ok", "version": "0.1.0", "valkey": "ok", "uptimeSeconds": 41, "instances": 1 }
+```
+
+`200` with `"valkey": "ok"` is healthy. A Valkey that does not answer is `503` with
+`"status": "degraded"` and `"valkey": "down"`, because every decision lives in the store and
+a relay that cannot reach it cannot keep one.
 
 ## Frames
 
-Both sides speak versioned JSON frames, append-only. The current version is `2`, which
-added an optional `preview` body to an ask option so a questionnaire's markdown travels
-inside `ask.open` instead of a frame of its own. A reader accepts versions `1` through `2`
-— an older frame is a valid subset of the newer shape — and refuses anything newer, because
-a shape it cannot know is worse guessed at than refused.
+Both sides speak versioned JSON frames, append-only. The current version is `3`, which added
+the relay's `revoked` frame; `2` added an optional `preview` body to an ask option so a
+questionnaire's markdown travels inside `ask.open` instead of a frame of its own. A reader
+accepts versions `1` through `3` — an older frame is a valid subset of the newer shape — and
+refuses anything newer, because a shape it cannot know is worse guessed at than refused.
+
+`revoked` is the only frame of this version: the relay sends it to a plugin whose
+`PISIG_TOKEN` an operator has rotated away, before closing the socket with `4401`.
+
+| Direction | Frames |
+| --- | --- |
+| plugin → relay | `hello`, `session`, `ask.open`, `ask.verdict`, `ask.closed`, `settled`, `reply.ack`, `session.end`, `pong` |
+| relay → plugin | `hello.ok`, `ask.answer`, `reply`, `ping`, `revoked` |
 
 ## Replying to a settled notice
 
@@ -72,6 +96,7 @@ with the logger, so a token is replaced with `[redacted]` wherever it would othe
 | `slack.dedupe` | the same `event_id` was delivered twice | `eventId` |
 | `slack.retry` | a Slack call was rate-limited or failed transiently | `action`, `attempt`, `reason`, `waitMs` |
 | `slack.failed` | a Slack call gave up after its attempts | `action`, `attempt`, `reason` |
+| `auth.revoked` | a plugin presented a token an operator rotated away | `instanceId`, `reason: "token_rotated"` |
 
 ## Lifecycle
 

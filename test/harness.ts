@@ -36,6 +36,12 @@ export interface HarnessOptions {
   retry?: { attempts: number; baseBackoffMs: number; maxBackoffMs: number }
   /** How long the extension waits for `tool_result` after `blocked: false` before degrading. */
   resultWaitMs?: number
+  /** The token the relay accepts, so a test can present a different one. Defaults to `TEST_TOKEN`. */
+  relayToken?: string
+  /** Tokens the relay treats as rotated away, so it says `revoked` instead of closing mutely. */
+  revokedTokens?: string[]
+  /** `false` makes the store's `ping` fail, so `/healthz` can be seen degrading. */
+  storePing?: boolean
 }
 
 export interface AskPromptQuestion {
@@ -50,6 +56,20 @@ export interface ModalAnswerInput {
   /** Radio value for a single-select question; checkbox values for a multi-select one. */
   optionIndexes?: number[]
   text?: string
+}
+
+/** One line the fake host's `ctx.ui.notify` received. */
+export interface Notified {
+  message: string
+  type: "info" | "warning" | "error" | undefined
+}
+
+/** The extension commands the real extension registered, by name. */
+export interface FakeCommands {
+  /** Run the command the extension registered under `name`, as `/name args` does. */
+  run(name: string, args?: string): Promise<void>
+  /** Whether the extension registered a command with this name. */
+  has(name: string): boolean
 }
 
 /** How the terminal's tool result reported one answered question, as `details.answers` carries it. */
@@ -110,6 +130,10 @@ export interface Harness {
   shortSessionId: string
   cwd: string
   signal(): SignalController
+  /** The slash commands the real extension registered (`signal:on`, `:off`, `:status`). */
+  commands: FakeCommands
+  /** Every `ctx.ui.notify` the extension made, in order. */
+  notifications(): Notified[]
   /** Fire `session_start` the way pi does, with `mode` the current run mode. */
   startSession(mode?: string): void
   /** Fire `agent_settled` for the current run. */
@@ -217,7 +241,14 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
   mkdirSync(agentDir, { recursive: true })
   const logFile = join(agentDir, "pi-slack-signal.log")
 
-  const store = memoryStore()
+  const store = options.storePing === false
+    ? {
+        ...memoryStore(),
+        ping: async () => {
+          throw new Error("valkey unreachable")
+        },
+      }
+    : memoryStore()
   const logLines: LogLine[] = []
   const frames: Array<{ direction: "in" | "out"; frame: { v: number; type: string } }> = []
   const slack = fakeSlack()
@@ -231,7 +262,8 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
   const makeRelay = (port: number): Relay =>
     createRelay({
       port,
-      token: TEST_TOKEN,
+      token: options.relayToken ?? TEST_TOKEN,
+      ...(options.revokedTokens ? { revokedTokens: options.revokedTokens } : {}),
       allowedUserId: TEST_USER,
       store,
       slack,
@@ -303,6 +335,8 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
     shortSessionId: sessionId.slice(0, 8),
     cwd,
     signal: () => controller,
+    commands: host.commands,
+    notifications: () => host.notifications,
     startSession: (mode = "tui") => host.startSession(mode),
     settle: async ({ aborted = false, text = "" } = {}) => {
       host.setLastAssistantText(text)
@@ -539,6 +573,10 @@ interface FakePiHost {
   pi: ExtensionAPI
   emittedAnswers: Array<Record<string, unknown>>
   userMessages: InjectedUserMessage[]
+  /** The slash commands the extension registered, by the name it used. */
+  commands: FakeCommands
+  /** Every `ctx.ui.notify` the extension made, in order. */
+  notifications: Notified[]
   startSession(mode: string): void
   startRun(): void
   endSession(): void
@@ -605,6 +643,8 @@ function fakePiHost(input: { cwd: string; sessionId: string }): FakePiHost {
   const busListeners = new Map<string, Set<(data: unknown) => void>>()
   const emittedAnswers: Array<Record<string, unknown>> = []
   const userMessages: InjectedUserMessage[] = []
+  const notifications: Notified[] = []
+  const registered = new Map<string, (args: string, ctx: unknown) => Promise<void>>()
   let lastAssistantText = ""
   let mode = "tui"
 
@@ -786,7 +826,12 @@ function fakePiHost(input: { cwd: string; sessionId: string }): FakePiHost {
       buildContextEntries: () => entries(),
       buildSessionProjection: () => undefined,
     },
-    ui: { setStatus() {}, notify() {} },
+    ui: {
+      setStatus() {},
+      notify(message: string, type?: "info" | "warning" | "error") {
+        notifications.push({ message, type })
+      },
+    },
     isIdle: () => true,
     isProjectTrusted: () => true,
     signal: undefined,
@@ -809,7 +854,9 @@ function fakePiHost(input: { cwd: string; sessionId: string }): FakePiHost {
     sendUserMessage(content: unknown, options?: Record<string, unknown>) {
       userMessages.push({ content: typeof content === "string" ? content : String(content), options })
     },
-    registerCommand() {},
+    registerCommand(name: string, options: { handler: (args: string, ctx: unknown) => Promise<void> }) {
+      registered.set(name, options.handler)
+    },
     registerTool() {},
     getSessionName: () => undefined,
   } as unknown as ExtensionAPI
@@ -835,6 +882,15 @@ function fakePiHost(input: { cwd: string; sessionId: string }): FakePiHost {
     pi,
     emittedAnswers,
     userMessages,
+    notifications,
+    commands: {
+      has: (name: string) => registered.has(name),
+      run: async (name: string, args = "") => {
+        const handler = registered.get(name)
+        if (!handler) throw new Error(`no command registered as ${name}`)
+        await handler(args, ctx)
+      },
+    },
     setLastAssistantText: (text) => {
       lastAssistantText = text
     },

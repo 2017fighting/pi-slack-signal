@@ -24,7 +24,7 @@ const PLUGIN_FRAMES = [
   "session.end",
   "pong",
 ]
-const RELAY_FRAMES = ["hello.ok", "ask.answer", "reply", "ping"]
+const RELAY_FRAMES = ["hello.ok", "ask.answer", "reply", "ping", "revoked"]
 
 describe("the wire", () => {
   test("carries only the frames the contract table names", async () => {
