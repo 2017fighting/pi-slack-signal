@@ -4,7 +4,6 @@ import { dirname } from "node:path"
 import { createLogger, type LogLevel, type LogLine } from "@pi-slack-signal/core"
 
 export const DEFAULT_NOTICE_CHARS = 2500
-export const DEFAULT_HEARTBEAT_MS = 15_000
 
 /** The reachable relay and the credential it presents: both or neither. */
 export interface SignalConfig {

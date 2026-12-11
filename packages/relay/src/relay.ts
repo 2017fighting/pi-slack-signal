@@ -31,6 +31,8 @@ export interface RelayOptions {
   allowedUserId: string
   store: Store
   slack: SlackSurface
+  /** How often the relay pings a live instance; a pong is the freshness it records. */
+  heartbeatMs?: number
   logger?: Logger
   onFrame?: (direction: "in" | "out", frame: PluginFrame | RelayFrame) => void
   now?: () => number
@@ -98,7 +100,7 @@ export function createRelay(options: RelayOptions): Relay {
       v: FRAME_VERSION,
       type: "hello.ok",
       instanceId: frame.instanceId,
-      heartbeatMs: HEARTBEAT_MS,
+      heartbeatMs: options.heartbeatMs ?? HEARTBEAT_MS,
       serverVersion: SERVER_VERSION,
     }
     send(socket, ok)
@@ -223,7 +225,7 @@ export function createRelay(options: RelayOptions): Relay {
   const heartbeat = setInterval(() => {
     const ping: PingFrame = { v: FRAME_VERSION, type: "ping", at: now() }
     for (const socket of sockets.values()) send(socket, ping)
-  }, HEARTBEAT_MS)
+  }, options.heartbeatMs ?? HEARTBEAT_MS)
   heartbeat.unref?.()
 
   const url = `ws://${options.hostname ?? "127.0.0.1"}:${server.port}/ext`

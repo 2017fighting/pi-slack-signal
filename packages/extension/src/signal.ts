@@ -30,7 +30,6 @@ export interface SettledNotice {
 export interface SignalOptions {
   env?: Environment
   logFile?: string
-  heartbeatMs?: number
   /** A dial the host can turn off in a test, or a session that never mirrors. */
   enabled?: boolean
   now?: () => number
@@ -56,13 +55,11 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
   const logPath = options.logFile ?? defaultLogFile(env)
   const logger = extensionLogger(logPath, configState.kind === "configured" ? configState.config.token : undefined)
   const enabled = (options.enabled ?? true) && isEnabled(env)
-  const heartbeatMs = options.heartbeatMs ?? 15_000
   const machine = machineName(env)
 
   let instanceId = ""
   let sessionId = ""
   let socket: WebSocket | undefined
-  let heartbeat: ReturnType<typeof setInterval> | undefined
   let closed = false
   let connected = false
 
@@ -78,8 +75,6 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
     },
     stop() {
       closed = true
-      if (heartbeat) clearInterval(heartbeat)
-      heartbeat = undefined
       socket?.close(1000, "session ended")
       socket = undefined
       connected = false
@@ -174,10 +169,6 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
       if (!closed) scheduleReconnect(ctx)
     })
 
-    heartbeat = setInterval(() => {
-      send({ v: FRAME_VERSION, type: "pong", at: now() })
-    }, Math.max(1000, Math.floor(heartbeatMs / 2)))
-    heartbeat.unref?.()
   }
 
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined

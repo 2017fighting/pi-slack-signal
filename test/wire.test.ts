@@ -14,7 +14,7 @@ const RELAY_FRAMES = ["hello.ok", "ping"]
 
 describe("the wire", () => {
   test("carries only the frames the contract table names", async () => {
-    harness = await startHarness({ heartbeatMs: 60 })
+    harness = await startHarness({ relayHeartbeatMs: 60 })
     harness.startSession("tui")
     await harness.waitForConnect()
     await harness.settle({ text: "done" })

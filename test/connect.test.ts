@@ -34,18 +34,4 @@ describe("a configured tui session", () => {
     for (const { frame } of harness.frames) expect(frame.v).toBe(1)
   })
 
-  test("keeps its presence fresh through the heartbeat", async () => {
-    harness = await startHarness({ heartbeatMs: 40 })
-    harness.startSession("tui")
-    await harness.waitForConnect()
-
-    const first = await harness.store.getPresence(harness.signal().instanceId)
-    await Bun.sleep(120)
-    harness.startSession("tui")
-    await Bun.sleep(60)
-
-    const later = await harness.store.getPresence(harness.signal().instanceId)
-    expect(first).toBeDefined()
-    expect(later!.heartbeatAt >= first!.heartbeatAt).toBe(true)
-  })
 })

@@ -15,7 +15,6 @@ export const TEST_USER = "U0ALLOWLIST"
 export interface HarnessOptions {
   /** Only these are set; everything else falls back to the defaults below. */
   env?: Record<string, string | undefined>
-  heartbeatMs?: number
   cwd?: string
   sessionId?: string
   /** How often the relay pings, so a presence test need not wait 15 s. */
@@ -94,7 +93,6 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
       ...(options.env && "PISIG_TOKEN" in options.env ? {} : { PISIG_TOKEN: TEST_TOKEN }),
     },
     logFile,
-    heartbeatMs: options.heartbeatMs ?? 15_000,
   })
 
   const harness: Harness = {
