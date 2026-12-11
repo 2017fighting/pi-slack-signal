@@ -356,7 +356,7 @@ describe("stale clicks after a terminal state", () => {
 })
 
 describe("Slack submit losing the race to a terminal answer", () => {
-  test("is refused by the plugin verdict, edits the message to Already answered, and keeps it even when tool_result follows", async () => {
+  test("is refused by the plugin verdict and edits the DM to Answered in the terminal with the terminal answer once tool_result arrives", async () => {
     harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" } })
     harness.startSession("tui")
     await harness.waitForConnect()
@@ -393,23 +393,163 @@ describe("Slack submit losing the race to a terminal answer", () => {
       ok: false,
       code: "not_found",
     })
+    // Button is removed immediately on the not_found verdict so no stale click can open a modal.
+    expect(findButtons(harness.slack.updates[0]!.blocks)).toHaveLength(0)
 
     // Pi now fires tool_result for the terminal answer, emitting ask.closed.
     handle.deliverResult({
       cancelled: false,
       answers: [{ questionIndex: 0, kind: "option", answer: "Postgres.js" }],
     })
-    await waitUntil(() => harness!.frames.some((f) => f.frame.type === "ask.closed"), "ask.closed frame")
-    await Bun.sleep(50)
+    await waitUntil(
+      () => Boolean(harness!.updateTexts().at(-1)?.includes("Answered in the terminal")),
+      "DM edit with terminal answer",
+    )
 
-    // The message remains `Already answered` with no button and no duplicate overwrite.
-    expect(harness.slack.updates).toHaveLength(1)
-    const update = harness.slack.updates[0]!
-    expect(update.channel).toBe(post.channel)
-    expect(update.ts).toBe(post.ts)
-    expect(findButtons(update.blocks)).toHaveLength(0)
-    expect(harness.updateTexts()[0]).toContain("Already answered")
+    // The DM is edited in place with `Answered in the terminal` and the terminal answer, never Slack's losing pick.
+    const finalUpdate = harness.slack.updates.at(-1)!
+    expect(finalUpdate.channel).toBe(post.channel)
+    expect(finalUpdate.ts).toBe(post.ts)
+    expect(findButtons(finalUpdate.blocks)).toHaveLength(0)
+
+    const finalText = harness.updateTexts().at(-1)!
+    expect(finalText).toContain("Answered in the terminal")
+    expect(finalText).toContain("Which database driver should we use?")
+    expect(finalText).toContain("Postgres.js")
+    expect(finalText).not.toContain("node-postgres")
     expect(harness.slack.ephemerals[0]!.text.toLowerCase()).toContain("already answered")
+
+    // A later stale click opens no modal and answers ephemerally.
+    const staleClick = await harness.clickAnswer(0)
+    expect(staleClick.acked).toBe(true)
+    expect(harness.slack.modals).toHaveLength(1)
+    expect(harness.slack.ephemerals).toHaveLength(2)
+    expect(harness.slack.ephemerals[1]!.text.toLowerCase()).toContain("already answered")
+  })
+
+  test("edits the DM with every terminal answer across a multi-question questionnaire when Slack loses the race", async () => {
+    harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    const handle = harness.openQuestion({ toolCallId: "call-lose-race-multi", questions: multiQuestion })
+    await harness.waitForPosts(1)
+    const post = harness.slack.posts[0]!
+
+    await harness.clickAnswer(0)
+    handle.closeFromTerminal()
+
+    const ack = await harness.submitModal({
+      answers: [{ optionIndexes: [1] }, { optionIndexes: [0] }, { optionIndexes: [0] }],
+    })
+    expect(ack.acked).toBe(true)
+    await harness.waitForUpdates(1)
+    await harness.waitForEphemerals(1)
+
+    handle.deliverResult({
+      cancelled: false,
+      answers: [
+        { questionIndex: 0, kind: "option", answer: "Postgres.js" },
+        { questionIndex: 1, kind: "multi", selected: ["Staging", "Production"], answer: "plus canary" },
+        { questionIndex: 2, kind: "custom", answer: "Run during maintenance window" },
+      ],
+    })
+    await waitUntil(
+      () => Boolean(harness!.updateTexts().at(-1)?.includes("Answered in the terminal")),
+      "DM edit with multi-question terminal answers",
+    )
+
+    const finalUpdate = harness.slack.updates.at(-1)!
+    expect(finalUpdate.channel).toBe(post.channel)
+    expect(finalUpdate.ts).toBe(post.ts)
+    expect(findButtons(finalUpdate.blocks)).toHaveLength(0)
+
+    const finalText = harness.updateTexts().at(-1)!
+    expect(finalText).toContain("Answered in the terminal")
+    expect(finalText).toContain("Which database driver should we use?")
+    expect(finalText).toContain("Postgres.js")
+    expect(finalText).toContain("Which environments should be enabled?")
+    expect(finalText).toContain("Staging, Production")
+    expect(finalText).toContain("plus canary")
+    expect(finalText).toContain("Any migration note?")
+    expect(finalText).toContain("Run during maintenance window")
+    expect(finalText).not.toContain("node-postgres")
+  })
+
+  test("edits the DM to Cancelled in the terminal when Slack loses the race to Esc in the terminal", async () => {
+    harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    const handle = harness.openQuestion({ toolCallId: "call-lose-race-cancel", questions: singleQuestion })
+    await harness.waitForPosts(1)
+    const post = harness.slack.posts[0]!
+
+    await harness.clickAnswer(0)
+    handle.closeFromTerminal()
+
+    const ack = await harness.submitModal({ optionIndex: 1 })
+    expect(ack.acked).toBe(true)
+    await harness.waitForUpdates(1)
+    await harness.waitForEphemerals(1)
+
+    handle.deliverResult({ cancelled: true, answers: [] })
+    await waitUntil(
+      () => Boolean(harness!.updateTexts().at(-1)?.includes("Cancelled in the terminal")),
+      "DM edit with terminal cancellation",
+    )
+
+    const finalUpdate = harness.slack.updates.at(-1)!
+    expect(finalUpdate.channel).toBe(post.channel)
+    expect(finalUpdate.ts).toBe(post.ts)
+    expect(findButtons(finalUpdate.blocks)).toHaveLength(0)
+
+    const finalText = harness.updateTexts().at(-1)!
+    expect(finalText).toContain("Cancelled in the terminal")
+    expect(finalText).toContain("Which database driver should we use?")
+    expect(finalText).not.toContain("Answered in the terminal")
+    expect(finalText).not.toContain("node-postgres")
+  })
+
+  test("still edits the DM with terminal answers when the relay restarts between not_found and tool_result", async () => {
+    harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" }, resultWaitMs: 5_000 })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    const handle = harness.openQuestion({ toolCallId: "call-lose-race-restart", questions: singleQuestion })
+    await harness.waitForPosts(1)
+    const post = harness.slack.posts[0]!
+
+    await harness.clickAnswer(0)
+    handle.closeFromTerminal()
+
+    const ack = await harness.submitModal({ optionIndex: 1 })
+    expect(ack.acked).toBe(true)
+    await harness.waitForUpdates(1)
+    await harness.waitForEphemerals(1)
+
+    // Fresh relay with empty in-memory maps shares only the Store; reconnect must not reopen the card.
+    await harness.restartRelay()
+    expect(harness.slack.posts).toHaveLength(1)
+
+    handle.deliverResult({
+      cancelled: false,
+      answers: [{ questionIndex: 0, kind: "option", answer: "Postgres.js" }],
+    })
+    await waitUntil(
+      () => Boolean(harness!.updateTexts().at(-1)?.includes("Answered in the terminal")),
+      "DM edit with terminal answer after relay restart",
+    )
+
+    const finalUpdate = harness.slack.updates.at(-1)!
+    expect(finalUpdate.channel).toBe(post.channel)
+    expect(finalUpdate.ts).toBe(post.ts)
+    expect(findButtons(finalUpdate.blocks)).toHaveLength(0)
+
+    const finalText = harness.updateTexts().at(-1)!
+    expect(finalText).toContain("Answered in the terminal")
+    expect(finalText).toContain("Postgres.js")
+    expect(finalText).not.toContain("node-postgres")
   })
 
   test("submitting an already-open modal after ask.closed already edited the card tells Slack it lost and sends nothing to pi", async () => {
