@@ -4,6 +4,7 @@ import { dirname } from "node:path"
 import { createLogger, type LogLevel, type LogLine } from "@pi-slack-signal/core"
 
 export const DEFAULT_NOTICE_CHARS = 2500
+export const DEFAULT_DELAY_SECONDS = 30
 
 /** The reachable relay and the credential it presents: both or neither. */
 export interface SignalConfig {
@@ -64,6 +65,14 @@ export function noticeChars(env: Environment = process.env): number {
   if (!raw) return DEFAULT_NOTICE_CHARS
   const parsed = Number.parseInt(raw, 10)
   return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_NOTICE_CHARS
+}
+
+/** How long a questionnaire stays open in the terminal before mirroring to Slack. */
+export function delayMs(env: Environment = process.env): number {
+  const raw = env.PISIG_DELAY_SECONDS?.trim()
+  if (!raw) return DEFAULT_DELAY_SECONDS * 1000
+  const parsed = Number(raw)
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.round(parsed * 1000) : DEFAULT_DELAY_SECONDS * 1000
 }
 
 export function isEnabled(env: Environment = process.env): boolean {

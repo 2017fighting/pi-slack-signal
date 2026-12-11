@@ -60,6 +60,37 @@ export interface SettledFrame extends FrameBase {
   settledAt: number
 }
 
+export interface AskOption {
+  /** 0-based index into the question's options, matching upstream's `optionIndexes`. */
+  index: number
+  label: string
+  description: string
+  hasPreview: boolean
+  /** Optional markdown preview body, attached by later tickets without reshaping this frame. */
+  preview?: string
+}
+
+export interface AskQuestion {
+  /** 0-based index into the questionnaire, matching upstream's `questionIndex`. */
+  index: number
+  question: string
+  header: string
+  multiSelect: boolean
+  options: AskOption[]
+}
+
+/** A questionnaire still open after the configured delay: one DM message per tool call. */
+export interface AskOpenFrame extends FrameBase {
+  type: "ask.open"
+  instanceId: string
+  sessionId: string
+  machine: string
+  cwd: string
+  toolCallId: string
+  questions: AskQuestion[]
+  openedAt: number
+}
+
 export interface PingFrame extends FrameBase {
   type: "ping"
   at: number
@@ -71,14 +102,14 @@ export interface PongFrame extends FrameBase {
 }
 
 /** Frames a plugin may send. */
-export type PluginFrame = HelloFrame | SessionFrame | SettledFrame | PongFrame
+export type PluginFrame = HelloFrame | SessionFrame | AskOpenFrame | SettledFrame | PongFrame
 
 /** Frames a relay may send. */
 export type RelayFrame = HelloOkFrame | PingFrame
 
 export type AnyFrame = PluginFrame | RelayFrame
 
-const PLUGIN_TYPES = new Set(["hello", "session", "settled", "pong"])
+const PLUGIN_TYPES = new Set(["hello", "session", "ask.open", "settled", "pong"])
 const RELAY_TYPES = new Set(["hello.ok", "ping"])
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -87,6 +118,24 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isString(value: unknown): value is string {
   return typeof value === "string"
+}
+
+function isAskOption(value: unknown): value is AskOption {
+  if (!isRecord(value)) return false
+  if (typeof value.index !== "number" || !Number.isInteger(value.index) || value.index < 0) return false
+  if (!isString(value.label) || !isString(value.description)) return false
+  if (typeof value.hasPreview !== "boolean") return false
+  if (value.preview !== undefined && !isString(value.preview)) return false
+  return true
+}
+
+function isAskQuestion(value: unknown): value is AskQuestion {
+  if (!isRecord(value)) return false
+  if (typeof value.index !== "number" || !Number.isInteger(value.index) || value.index < 0) return false
+  if (!isString(value.question) || !isString(value.header)) return false
+  if (typeof value.multiSelect !== "boolean") return false
+  if (!Array.isArray(value.options) || !value.options.every(isAskOption)) return false
+  return true
 }
 
 /** A frame this build understands, or `undefined` for anything else on the wire. */
@@ -111,6 +160,13 @@ export function decodePluginFrame(raw: string): PluginFrame | undefined {
       if (!isString(parsed.machine) || !isString(parsed.cwd)) return undefined
       if (!(parsed.name === null || isString(parsed.name))) return undefined
       return parsed as unknown as SessionFrame
+    case "ask.open":
+      if (!isString(parsed.instanceId) || !isString(parsed.sessionId)) return undefined
+      if (!isString(parsed.machine) || !isString(parsed.cwd) || !isString(parsed.toolCallId)) return undefined
+      if (!Array.isArray(parsed.questions) || parsed.questions.length === 0) return undefined
+      if (!parsed.questions.every(isAskQuestion)) return undefined
+      if (typeof parsed.openedAt !== "number") return undefined
+      return parsed as unknown as AskOpenFrame
     case "settled":
       if (!isString(parsed.instanceId) || !isString(parsed.noticeId)) return undefined
       if (!isString(parsed.sessionId) || !isString(parsed.machine) || !isString(parsed.cwd)) return undefined

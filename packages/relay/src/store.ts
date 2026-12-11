@@ -1,3 +1,5 @@
+import type { AskQuestion } from "@pi-slack-signal/protocol"
+
 /**
  * Relay state, behind an injected interface: the tests put a memory store here,
  * the process puts the shared Valkey. Nothing else in the relay keeps state, so
@@ -12,6 +14,27 @@ export interface Presence {
   heartbeatAt: number
 }
 
+export type QuestionState =
+  | "pending"
+  | "answered-slack"
+  | "answered-terminal"
+  | "cancelled-terminal"
+  | "expired"
+
+export interface QuestionRecord {
+  toolCallId: string
+  instanceId: string
+  sessionId: string
+  machine: string
+  cwd: string
+  channel: string
+  ts: string
+  state: QuestionState
+  questions: AskQuestion[]
+  openedAt: number
+  updatedAt: number
+}
+
 export interface Store {
   putPresence(presence: Presence): Promise<void>
   /** Every presence record the store holds, so a silent one can be found. */
@@ -22,11 +45,15 @@ export interface Store {
   /** The DM the relay opened with the allowlisted user, once it has opened one. */
   getDmChannel(userId: string): Promise<string | undefined>
   putDmChannel(userId: string, channelId: string): Promise<void>
+  /** Question-to-message mapping, keyed by `toolCallId`, surviving relay restarts. */
+  putQuestion(question: QuestionRecord): Promise<void>
+  getQuestion(toolCallId: string): Promise<QuestionRecord | undefined>
 }
 
 export function memoryStore(): Store {
   const presence = new Map<string, Presence>()
   const dms = new Map<string, string>()
+  const questions = new Map<string, QuestionRecord>()
   return {
     async putPresence(next) {
       presence.set(next.instanceId, { ...next })
@@ -50,6 +77,13 @@ export function memoryStore(): Store {
     },
     async putDmChannel(userId, channelId) {
       dms.set(userId, channelId)
+    },
+    async putQuestion(next) {
+      questions.set(next.toolCallId, structuredClone(next))
+    },
+    async getQuestion(toolCallId) {
+      const found = questions.get(toolCallId)
+      return found ? structuredClone(found) : undefined
     },
   }
 }

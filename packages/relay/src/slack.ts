@@ -1,3 +1,5 @@
+import type { AskQuestion } from "@pi-slack-signal/protocol"
+
 /**
  * The Slack surface the relay owns. This interface is the seam tests swap a
  * fake into, and it is deliberately the only Slack-shaped thing in the process:
@@ -17,6 +19,9 @@ export interface SlackSurface {
 
 /** Slack's own cap on a `section` block's text; longer text is cut, not rejected. */
 export const SLACK_SECTION_LIMIT = 3000
+
+/** Action id for the single `Answer` button on a pending question card. */
+export const ANSWER_ACTION_ID = "pisig_answer"
 
 /** Where the plugin cut the assistant text, so the reader knows nothing was lost silently. */
 export const TRUNCATED = "_… truncated at PISIG_NOTICE_CHARS_"
@@ -69,6 +74,64 @@ export function noticeText(input: {
   ]
     .filter(Boolean)
     .join("\n\n")
+}
+
+/**
+ * Pending question DM blocks: header naming the terminal, each question with
+ * every option's label and full description, and one `Answer` button.
+ */
+export function questionBlocks(input: {
+  machine: string
+  cwd: string
+  shortSessionId: string
+  toolCallId: string
+  questions: AskQuestion[]
+}): unknown[] {
+  const blocks: unknown[] = [
+    {
+      type: "section",
+      text: {
+        type: "mrkdwn",
+        text: `*pi needs an answer* · \`${input.machine}\` · \`${input.cwd}\` · \`${input.shortSessionId}\``,
+      },
+    },
+  ]
+
+  for (const q of input.questions) {
+    const lines = [
+      `*${q.question}*`,
+      ...q.options.map((opt) => (opt.description ? `• *${opt.label}*: ${opt.description}` : `• *${opt.label}*`)),
+    ]
+    blocks.push({
+      type: "section",
+      text: { type: "mrkdwn", text: clamp(lines.join("\n")) },
+    })
+  }
+
+  blocks.push({
+    type: "actions",
+    elements: [
+      {
+        type: "button",
+        action_id: ANSWER_ACTION_ID,
+        text: { type: "plain_text", text: "Answer" },
+        style: "primary",
+        value: input.toolCallId,
+      },
+    ],
+  })
+
+  return blocks
+}
+
+/** Fallback text for a pending question notification. */
+export function questionText(input: {
+  machine: string
+  shortSessionId: string
+  questions: AskQuestion[]
+}): string {
+  const summary = input.questions.map((q) => q.question).join(" / ")
+  return `pi needs an answer · ${input.machine} · ${input.shortSessionId}: ${summary}`
 }
 
 /**

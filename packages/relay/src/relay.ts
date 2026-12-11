@@ -4,6 +4,7 @@ import {
   CLOSE_PROTOCOL,
   CLOSE_UNAUTHORIZED,
   FRAME_VERSION,
+  type AskOpenFrame,
   type HelloOkFrame,
   type HelloFrame,
   type PingFrame,
@@ -14,7 +15,7 @@ import {
   decodePluginFrame,
 } from "@pi-slack-signal/protocol"
 import type { SlackSurface } from "./slack.ts"
-import { noticeBlocks, noticeText } from "./slack.ts"
+import { noticeBlocks, noticeText, questionBlocks, questionText } from "./slack.ts"
 import type { Presence, Store } from "./store.ts"
 
 export const SERVER_VERSION = "0.1.0"
@@ -128,7 +129,7 @@ export function createRelay(options: RelayOptions): Relay {
     })
   }
 
-  async function handleSettled(frame: SettledFrame): Promise<void> {
+  async function ensureDmChannel(): Promise<string> {
     let channelId = await store.getDmChannel(options.allowedUserId)
     if (!channelId) {
       const opened = await slack.openConversation({ userId: options.allowedUserId })
@@ -136,6 +137,59 @@ export function createRelay(options: RelayOptions): Relay {
       await store.putDmChannel(options.allowedUserId, channelId)
       log("dm.opened", { channel: channelId })
     }
+    return channelId
+  }
+
+  async function handleAskOpen(frame: AskOpenFrame): Promise<void> {
+    const existing = await store.getQuestion(frame.toolCallId)
+    if (existing) {
+      log("ask.post.skipped", { instanceId: frame.instanceId, toolCallId: frame.toolCallId, state: existing.state })
+      return
+    }
+
+    const channelId = await ensureDmChannel()
+    const shortSessionId = frame.sessionId.slice(0, 8)
+    const posted = await slack.postMessage({
+      channel: channelId,
+      text: questionText({
+        machine: frame.machine,
+        shortSessionId,
+        questions: frame.questions,
+      }),
+      blocks: questionBlocks({
+        machine: frame.machine,
+        cwd: frame.cwd,
+        shortSessionId,
+        toolCallId: frame.toolCallId,
+        questions: frame.questions,
+      }),
+    })
+
+    const at = now()
+    await store.putQuestion({
+      toolCallId: frame.toolCallId,
+      instanceId: frame.instanceId,
+      sessionId: frame.sessionId,
+      machine: frame.machine,
+      cwd: frame.cwd,
+      channel: posted.channel,
+      ts: posted.ts,
+      state: "pending",
+      questions: frame.questions,
+      openedAt: frame.openedAt,
+      updatedAt: at,
+    })
+
+    log("ask.post", {
+      instanceId: frame.instanceId,
+      toolCallId: frame.toolCallId,
+      channel: posted.channel,
+      ts: posted.ts,
+    })
+  }
+
+  async function handleSettled(frame: SettledFrame): Promise<void> {
+    const channelId = await ensureDmChannel()
 
     const shortSessionId = frame.sessionId.slice(0, 8)
     const posted = await slack.postMessage({
@@ -217,6 +271,9 @@ export function createRelay(options: RelayOptions): Relay {
         return
       case "session":
         await handleSession(socket, frame)
+        return
+      case "ask.open":
+        await handleAskOpen(frame)
         return
       case "settled":
         await handleSettled(frame)
