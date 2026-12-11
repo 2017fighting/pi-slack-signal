@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { FRAME_VERSION } from "../packages/protocol/src/index.ts"
-import { DEFAULT_RETRY, backoffMs, classifySlackError } from "../packages/relay/src/retry.ts"
 import { findButtons, startHarness, TEST_TOKEN, waitUntil, type AskPromptQuestion, type Harness } from "./harness.ts"
 
 let harness: Harness | undefined
@@ -570,27 +569,113 @@ describe("the transitions this ticket owns, in the log", () => {
 })
 
 describe("what counts as retryable", () => {
-  test("a rate limit carries its wait, a 5xx and a reset are transient, everything else is permanent", () => {
-    // Slack's own hint, either field.
-    expect(classifySlackError({ code: "ratelimited", retryAfter: 2 })).toEqual({
-      reason: "rate_limited",
-      retryAfterMs: 2000,
-    })
-    expect(classifySlackError({ code: "ratelimited", headers: { "retry-after": "3" } })).toEqual({
-      reason: "rate_limited",
-      retryAfterMs: 3000,
-    })
-    // Transient, no hint: the backoff decides.
-    expect(classifySlackError({ status: 503 })).toEqual({ reason: "transient" })
-    expect(classifySlackError({ original: { code: "ECONNRESET" } })).toEqual({ reason: "transient" })
-    // Permanent: a retry would only delay the log line that says so.
-    expect(classifySlackError({ code: "channel_not_found" })).toBeUndefined()
-    expect(classifySlackError(new Error("boom"))).toBeUndefined()
+  test("retries a rate limit carrying a Retry-After header and caps the wait at maxBackoffMs", async () => {
+    harness = await startHarness({ retry: { attempts: 3, baseBackoffMs: 5, maxBackoffMs: 25 } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
 
-    // The backoff doubles and is capped, and Slack's hint never exceeds the cap.
-    expect(backoffMs(DEFAULT_RETRY, 1)).toBe(250)
-    expect(backoffMs(DEFAULT_RETRY, 3)).toBe(1_000)
-    expect(backoffMs(DEFAULT_RETRY, 9)).toBe(4_000)
-    expect(backoffMs(DEFAULT_RETRY, 1, 60_000)).toBe(4_000)
+    harness.slack.failNextPost({
+      times: 1,
+      error: Object.assign(new Error("ratelimited"), { code: "ratelimited", headers: { "retry-after": "0.02" } }),
+    })
+    await harness.settle({ text: "after header hint" })
+    await harness.waitForPosts(1)
+
+    expect(harness.postTexts()[0]).toContain("after header hint")
+    expect(harness.logLines.find((line) => line.event === "slack.retry")).toMatchObject({
+      action: "postMessage",
+      attempt: 1,
+      reason: "rate_limited",
+      retryAfterMs: 20,
+      waitMs: 20,
+    })
+
+    // A Slack hint past maxBackoffMs is capped rather than sleeping for a minute.
+    const started = Date.now()
+    harness.slack.failNextPost({
+      times: 1,
+      error: Object.assign(new Error("ratelimited"), { code: "ratelimited", retryAfter: 60 }),
+    })
+    await harness.settle({ text: "after capped hint" })
+    await harness.waitForPosts(2)
+
+    expect(Date.now() - started).toBeLessThan(1_000)
+    expect(harness.postTexts()[1]).toContain("after capped hint")
+    const retries = harness.logLines.filter((line) => line.event === "slack.retry")
+    expect(retries.at(-1)).toMatchObject({
+      action: "postMessage",
+      attempt: 1,
+      reason: "rate_limited",
+      retryAfterMs: 60_000,
+      waitMs: 25,
+    })
+  })
+
+  test("retries transient 5xx and ECONNRESET errors with doubling backoff up to maxBackoffMs", async () => {
+    harness = await startHarness({ retry: { attempts: 4, baseBackoffMs: 5, maxBackoffMs: 15 } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    harness.slack.failNextPost({ times: 3, error: Object.assign(new Error("upstream 503"), { status: 503 }) })
+    await harness.settle({ text: "after 503 burst" })
+    await harness.waitForPosts(1)
+
+    expect(harness.postTexts()[0]).toContain("after 503 burst")
+    const firstRetries = harness.logLines.filter((line) => line.event === "slack.retry")
+    expect(firstRetries.map((line) => line.reason)).toEqual(["transient", "transient", "transient"])
+    expect(firstRetries.map((line) => line.waitMs)).toEqual([5, 10, 15])
+
+    harness.slack.failNextPost({
+      times: 1,
+      error: Object.assign(new Error("socket reset"), { original: { code: "ECONNRESET" } }),
+    })
+    await harness.settle({ text: "after socket reset" })
+    await harness.waitForPosts(2)
+
+    expect(harness.postTexts()[1]).toContain("after socket reset")
+    expect(harness.logLines.filter((line) => line.event === "slack.retry").at(-1)).toMatchObject({
+      action: "postMessage",
+      reason: "transient",
+      waitMs: 5,
+    })
+  })
+
+  test("does not retry permanent Slack errors and keeps the relay healthy for later runs", async () => {
+    harness = await startHarness({ retry: { attempts: 3, baseBackoffMs: 5, maxBackoffMs: 20 } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    harness.slack.failNextPost({
+      times: 1,
+      error: Object.assign(new Error("channel_not_found"), { code: "channel_not_found" }),
+    })
+    await harness.settle({ text: "missing channel" })
+    await waitUntil(
+      () => harness!.logLines.filter((line) => line.event === "slack.failed").length >= 1,
+      "permanent channel_not_found failure",
+    )
+
+    expect(harness.slack.postAttempts).toBe(1)
+    expect(harness.logLines.filter((line) => line.event === "slack.retry")).toHaveLength(0)
+    expect(harness.logLines.find((line) => line.event === "slack.failed")).toMatchObject({
+      action: "postMessage",
+      attempt: 1,
+      reason: "permanent",
+    })
+
+    harness.slack.failNextPost({ times: 1, error: new Error("boom") })
+    await harness.settle({ text: "generic error" })
+    await waitUntil(
+      () => harness!.logLines.filter((line) => line.event === "slack.failed").length >= 2,
+      "permanent generic failure",
+    )
+
+    expect(harness.slack.postAttempts).toBe(2)
+    expect(harness.logLines.filter((line) => line.event === "slack.retry")).toHaveLength(0)
+    expect(harness.slack.posts).toHaveLength(0)
+
+    await harness.settle({ text: "later run still posts" })
+    await harness.waitForPosts(1)
+    expect(harness.postTexts()[0]).toContain("later run still posts")
   })
 })
