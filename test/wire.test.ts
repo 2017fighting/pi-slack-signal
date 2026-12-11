@@ -10,7 +10,7 @@ afterEach(async () => {
 })
 
 /** The spec's contract table through this ticket: `session.end` arrives with ticket 06. */
-const PLUGIN_FRAMES = ["hello", "session", "ask.open", "ask.verdict", "settled", "reply.ack", "pong"]
+const PLUGIN_FRAMES = ["hello", "session", "ask.open", "ask.verdict", "ask.closed", "settled", "reply.ack", "pong"]
 const RELAY_FRAMES = ["hello.ok", "ask.answer", "reply", "ping"]
 
 describe("the wire", () => {
@@ -39,6 +39,27 @@ describe("the wire", () => {
     await harness.clickAnswer(1)
     await harness.submitModal({ optionIndex: 0 })
     await harness.waitForUpdates(1)
+
+    const terminalHandle = harness.openQuestion({
+      toolCallId: "call-wire-2",
+      questions: [
+        {
+          question: "Deploy?",
+          header: "Ship",
+          multiSelect: false,
+          options: [
+            { label: "Now", description: "Deploy immediately", hasPreview: false },
+            { label: "Later", description: "Hold off", hasPreview: false },
+          ],
+        },
+      ],
+    })
+    await harness.waitForPosts(3)
+    terminalHandle.settleInTerminal({
+      cancelled: false,
+      answers: [{ questionIndex: 0, kind: "option", answer: "Now" }],
+    })
+    await harness.waitForUpdates(2)
     await Bun.sleep(100)
 
     const seen = new Set(harness.frames.map((f) => f.frame.type))
@@ -52,6 +73,7 @@ describe("the wire", () => {
     expect(seen.has("ask.open")).toBe(true)
     expect(seen.has("ask.answer")).toBe(true)
     expect(seen.has("ask.verdict")).toBe(true)
+    expect(seen.has("ask.closed")).toBe(true)
     for (const { frame } of harness.frames) expect(frame.v).toBe(FRAME_VERSION)
   })
 

@@ -3,6 +3,8 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import {
   FRAME_VERSION,
   decodeRelayFrame,
+  type AskClosedAnswer,
+  type AskClosedFrame,
   type AskOpenFrame,
   type AskQuestion,
   type AskVerdictCode,
@@ -35,6 +37,9 @@ const ASK_USER_ANSWER_EVENT = "rpiv:ask-user:answer"
 const ASK_USER_ANSWER_RESULT_EVENT = "rpiv:ask-user:answer-result"
 const VERDICT_CODES = new Set<AskVerdictCode>(["not_found", "invalid_payload", "invalid_answer", "unsupported_host"])
 
+/** Bounded wait for `tool_result` after `blocked: false` before degrading to a status-only edit. */
+export const DEFAULT_RESULT_WAIT_MS = 2_000
+
 /** One questionnaire waiting for its delay timer or already mirrored to the relay. */
 interface PendingAsk {
   toolCallId: string
@@ -42,6 +47,7 @@ interface PendingAsk {
   openedAt: number
   posted: boolean
   timer: ReturnType<typeof setTimeout> | undefined
+  resultTimer: ReturnType<typeof setTimeout> | undefined
 }
 
 /**
@@ -107,6 +113,8 @@ export interface SignalOptions {
   /** A dial the host can turn off in a test, or a session that never mirrors. */
   enabled?: boolean
   now?: () => number
+  /** How long to wait for `tool_result` after `blocked: false` before a status-only edit. */
+  resultWaitMs?: number
 }
 
 export interface SignalController {
@@ -125,6 +133,7 @@ export interface SignalController {
 export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): SignalController {
   const env = options.env ?? process.env
   const now = options.now ?? Date.now
+  const resultWaitMs = options.resultWaitMs ?? DEFAULT_RESULT_WAIT_MS
   const configState = readConfig(env)
   const logPath = options.logFile ?? defaultLogFile(env)
   const logger = extensionLogger(logPath, configState.kind === "configured" ? configState.config.token : undefined)
@@ -150,7 +159,9 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
   const clearPendingTimers = (): void => {
     for (const ask of pendingAsks.values()) {
       if (ask.timer) clearTimeout(ask.timer)
+      if (ask.resultTimer) clearTimeout(ask.resultTimer)
       ask.timer = undefined
+      ask.resultTimer = undefined
     }
     pendingAsks.clear()
     inFlightRequests.clear()
@@ -426,6 +437,7 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
         openedAt: now(),
         posted: false,
         timer: undefined,
+        resultTimer: undefined,
       }
       entry.timer = setTimeout(() => {
         entry.timer = undefined
@@ -483,9 +495,72 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
         })
         return
       }
-      pendingAsks.delete(payload.toolCallId)
+      // Once mirrored to Slack, wait for `tool_result` so the edit carries the
+      // answers; if `tool_result` never arrives, degrade within a bounded wait.
+      if (!entry.posted || entry.resultTimer) return
+      const toolCallId = payload.toolCallId
+      entry.resultTimer = setTimeout(() => {
+        entry.resultTimer = undefined
+        if (closed || !pendingAsks.has(toolCallId)) return
+        pendingAsks.delete(toolCallId)
+        const frame: AskClosedFrame = {
+          v: FRAME_VERSION,
+          type: "ask.closed",
+          instanceId,
+          toolCallId,
+          outcome: "unknown",
+          closedAt: now(),
+        }
+        send(frame)
+        logger.warn("ask.closed", {
+          instanceId,
+          sessionId,
+          toolCallId,
+          outcome: frame.outcome,
+          reason: "result_timeout",
+        })
+      }, resultWaitMs)
+      entry.resultTimer.unref?.()
     }),
   )
+
+  pi.on("tool_result", (event) => {
+    const entry = pendingAsks.get(event.toolCallId)
+    if (!entry) return
+    if (entry.timer) {
+      clearTimeout(entry.timer)
+      entry.timer = undefined
+      pendingAsks.delete(event.toolCallId)
+      logger.info("ask.cancelled", {
+        instanceId,
+        sessionId,
+        toolCallId: event.toolCallId,
+        reason: "closed_before_delay",
+      })
+      return
+    }
+    if (entry.resultTimer) {
+      clearTimeout(entry.resultTimer)
+      entry.resultTimer = undefined
+    }
+    if (!entry.posted) {
+      pendingAsks.delete(event.toolCallId)
+      return
+    }
+    pendingAsks.delete(event.toolCallId)
+    const closedResult = readClosedResult(event.details)
+    const frame: AskClosedFrame = {
+      v: FRAME_VERSION,
+      type: "ask.closed",
+      instanceId,
+      toolCallId: event.toolCallId,
+      outcome: closedResult.outcome,
+      ...(closedResult.answers ? { answers: closedResult.answers } : {}),
+      closedAt: now(),
+    }
+    send(frame)
+    logger.info("ask.closed", { instanceId, sessionId, toolCallId: event.toolCallId, outcome: frame.outcome })
+  })
 
   unsubscribers.push(
     pi.events.on(ASK_USER_ANSWER_RESULT_EVENT, (data: unknown) => {
@@ -517,6 +592,12 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
         ...(code ? { code } : {}),
         ...(typeof payload.reason === "string" ? { reason: payload.reason } : {}),
       }
+      if (verdict.ok) {
+        const entry = pendingAsks.get(toolCallId)
+        if (entry?.timer) clearTimeout(entry.timer)
+        if (entry?.resultTimer) clearTimeout(entry.resultTimer)
+        pendingAsks.delete(toolCallId)
+      }
       send(verdict)
       logger.info("ask.verdict", {
         instanceId,
@@ -530,6 +611,34 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
   )
 
   return controller
+}
+
+function readClosedResult(details: unknown): { outcome: AskClosedFrame["outcome"]; answers?: AskClosedAnswer[] } {
+  if (!details || typeof details !== "object") return { outcome: "unknown" }
+  const record = details as { cancelled?: unknown; answers?: unknown }
+  if (record.cancelled === true) return { outcome: "cancelled" }
+  if (!Array.isArray(record.answers)) return { outcome: "unknown" }
+  const out: AskClosedAnswer[] = []
+  for (const raw of record.answers) {
+    if (!raw || typeof raw !== "object") continue
+    const item = raw as { questionIndex?: unknown; selected?: unknown; answer?: unknown; notes?: unknown }
+    if (typeof item.questionIndex !== "number" || !Number.isInteger(item.questionIndex) || item.questionIndex < 0) {
+      continue
+    }
+    const selected =
+      Array.isArray(item.selected) && item.selected.every((s): s is string => typeof s === "string")
+        ? item.selected
+        : undefined
+    const answer = typeof item.answer === "string" || item.answer === null ? item.answer : undefined
+    const notes = typeof item.notes === "string" ? item.notes : undefined
+    out.push({
+      questionIndex: item.questionIndex,
+      ...(selected !== undefined ? { selected } : {}),
+      ...(answer !== undefined ? { answer } : {}),
+      ...(notes !== undefined ? { notes } : {}),
+    })
+  }
+  return { outcome: "answered", answers: out }
 }
 
 function readPromptPayload(data: unknown): { toolCallId: string; questions: AskQuestion[] } | undefined {

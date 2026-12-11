@@ -30,6 +30,8 @@ export interface HarnessOptions {
   relayHeartbeatMs?: number
   /** How long the relay lets an instance stay silent before it is gone. */
   staleAfterMs?: number
+  /** How long the extension waits for `tool_result` after `blocked: false` before degrading. */
+  resultWaitMs?: number
 }
 
 export interface AskPromptQuestion {
@@ -46,10 +48,30 @@ export interface ModalAnswerInput {
   text?: string
 }
 
+/** How the terminal's tool result reported one answered question, as `details.answers` carries it. */
+export interface TerminalAnswer {
+  questionIndex: number
+  question?: string
+  kind: "option" | "custom" | "multi"
+  answer: string | null
+  selected?: string[]
+  notes?: string
+}
+
+/** The question plugin's `QuestionnaireResult`, which pi's `tool_result` carries in `details`. */
+export interface QuestionnaireResult {
+  answers: TerminalAnswer[]
+  cancelled: boolean
+}
+
 export interface OpenQuestionHandle {
   toolCallId: string
-  /** Close the questionnaire from the terminal side (answered or cancelled). */
+  /** Close the questionnaire from the terminal side (answered or cancelled), with no tool result. */
   closeFromTerminal(): void
+  /** The questionnaire settled in the terminal: `blocked` clears, then `tool_result` fires, as in pi. */
+  settleInTerminal(result: QuestionnaireResult): void
+  /** Fire the `tool_result` for a questionnaire that already closed in the terminal. */
+  deliverResult(result: QuestionnaireResult): void
   /** The accepted external answer payload, if an external answer won the gate. */
   readonly externalAnswer: Record<string, unknown> | undefined
 }
@@ -138,6 +160,13 @@ export interface Harness {
   close(): Promise<void>
 }
 
+export interface PausedCall {
+  /** Resolves once the relay has started the Slack API call. */
+  started: Promise<void>
+  /** Lets the in-flight Slack API call resolve. */
+  release(): void
+}
+
 export interface Slack extends SlackSurface {
   /** Every post the relay made, with the ts Slack answered with. */
   posts: Array<SlackPost & { ts: string }>
@@ -145,6 +174,8 @@ export interface Slack extends SlackSurface {
   updates: SlackUpdate[]
   modals: SlackOpenModal[]
   ephemerals: SlackEphemeral[]
+  /** Hold the next `postMessage` in flight until `release()` is called, simulating Slack HTTP latency. */
+  pauseNextPost(): PausedCall
 }
 
 export async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
@@ -192,6 +223,7 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
       ...(options.env && "PISIG_TOKEN" in options.env ? {} : { PISIG_TOKEN: TEST_TOKEN }),
     },
     logFile,
+    resultWaitMs: options.resultWaitMs,
   })
 
   const dispatchInteraction = async (interaction: SlackInteraction): Promise<AckResult> => {
@@ -367,17 +399,36 @@ function findButton(blocks: unknown): { action_id: string; value: string } | und
 }
 
 export function fakeSlack(): Slack {
+  let pendingPause: { markStarted: () => void; gate: Promise<void> } | undefined
   const slack: Slack = {
     posts: [],
     opens: [],
     updates: [],
     modals: [],
     ephemerals: [],
+    pauseNextPost() {
+      let markStarted!: () => void
+      let release!: () => void
+      const started = new Promise<void>((resolve) => {
+        markStarted = resolve
+      })
+      const gate = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      pendingPause = { markStarted, gate }
+      return { started, release }
+    },
     async openConversation({ userId }) {
       slack.opens.push(userId)
       return { channelId: `D${slack.opens.length}` }
     },
     async postMessage(input) {
+      if (pendingPause) {
+        const pause = pendingPause
+        pendingPause = undefined
+        pause.markStarted()
+        await pause.gate
+      }
       const post = { ...input, ts: `${slack.posts.length + 1}.000100` }
       slack.posts.push(post)
       return { channel: input.channel, ts: post.ts }
@@ -582,6 +633,34 @@ function fakePiHost(input: { cwd: string; sessionId: string }): FakePiHost {
     openQuestions.delete(toolCallId)
     reply()
     bus.emit("rpiv:ask-user:blocked", { active: false, toolCallId })
+    // Real pi fires `tool_result` after `execute()` returns from an external answer too.
+    const resolvedAnswers: TerminalAnswer[] = target.questions.map((q, qIndex) => {
+      const entry = byQuestion.get(qIndex)!
+      const picked = (entry.optionIndexes ?? []) as number[]
+      const customText = typeof entry.text === "string" ? entry.text : null
+      if (q.multiSelect) {
+        return {
+          questionIndex: qIndex,
+          question: q.question,
+          kind: "multi",
+          selected: picked.map((idx) => q.options[idx]!.label),
+          answer: customText,
+        }
+      }
+      if (customText !== null) {
+        return { questionIndex: qIndex, question: q.question, kind: "custom", answer: customText }
+      }
+      return { questionIndex: qIndex, question: q.question, kind: "option", answer: q.options[picked[0]!]!.label }
+    })
+    void dispatch("tool_result", {
+      type: "tool_result",
+      toolCallId,
+      toolName: "ask_user_question",
+      input: { questions: target.questions },
+      content: [{ type: "text", text: "Answered" }],
+      details: { answers: resolvedAnswers, cancelled: false },
+      isError: false,
+    })
   })
 
   const entries = (): unknown[] => [
@@ -723,10 +802,51 @@ function fakePiHost(input: { cwd: string; sessionId: string }): FakePiHost {
           openQuestions.delete(toolCallId)
           bus.emit("rpiv:ask-user:blocked", { active: false, toolCallId })
         },
+        settleInTerminal(result) {
+          this.closeFromTerminal()
+          this.deliverResult(result)
+        },
+        deliverResult(result) {
+          const questions = entry.questions
+          void dispatch("tool_result", {
+            type: "tool_result",
+            toolCallId,
+            toolName: "ask_user_question",
+            input: { questions },
+            content: [{ type: "text", text: result.cancelled ? "Cancelled" : "Answered" }],
+            details: {
+              ...result,
+              answers: result.answers.map((a) => ({
+                question: questions[a.questionIndex]?.question ?? "",
+                ...a,
+              })),
+            },
+            isError: false,
+          })
+        },
         get externalAnswer() {
           return entry.externalAnswer
         },
       }
     },
   }
+}
+
+/** Every button in a block tree, by action id, text and value. */
+export function findButtons(blocks: unknown): Array<{ action_id?: string; text?: { text?: string }; value?: string }> {
+  const buttons: Array<{ action_id?: string; text?: { text?: string }; value?: string }> = []
+  const walk = (node: unknown): void => {
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item)
+      return
+    }
+    if (!node || typeof node !== "object") return
+    const record = node as Record<string, unknown>
+    if (record.type === "button") {
+      buttons.push(record as { action_id?: string; text?: { text?: string }; value?: string })
+    }
+    for (const value of Object.values(record)) walk(value)
+  }
+  walk(blocks)
+  return buttons
 }

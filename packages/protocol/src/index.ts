@@ -130,6 +130,28 @@ export interface AskVerdictFrame extends FrameBase {
   reason?: string
 }
 
+export type AskClosedOutcome = "answered" | "cancelled" | "unknown"
+
+/** One question's resolved answer from `tool_result`'s `QuestionnaireResult`. */
+export interface AskClosedAnswer {
+  questionIndex: number
+  /** Chosen option labels for multi-select questions, in authored order. */
+  selected?: string[]
+  /** Chosen label (`option`), custom text (`custom`), or optional custom text (`multi`). */
+  answer?: string | null
+  notes?: string
+}
+
+/** Plugin -> relay: a posted questionnaire closed in the terminal. */
+export interface AskClosedFrame extends FrameBase {
+  type: "ask.closed"
+  instanceId: string
+  toolCallId: string
+  outcome: AskClosedOutcome
+  answers?: AskClosedAnswer[]
+  closedAt: number
+}
+
 export interface PingFrame extends FrameBase {
   type: "ping"
   at: number
@@ -177,6 +199,7 @@ export type PluginFrame =
   | SessionFrame
   | AskOpenFrame
   | AskVerdictFrame
+  | AskClosedFrame
   | SettledFrame
   | ReplyAckFrame
   | PongFrame
@@ -191,12 +214,14 @@ const PLUGIN_TYPES = new Set([
   "session",
   "ask.open",
   "ask.verdict",
+  "ask.closed",
   "settled",
   "reply.ack",
   "pong",
 ])
 const RELAY_TYPES = new Set(["hello.ok", "ask.answer", "reply", "ping"])
 const VERDICT_CODES = new Set<AskVerdictCode>(["not_found", "invalid_payload", "invalid_answer", "unsupported_host"])
+const CLOSED_OUTCOMES = new Set<AskClosedOutcome>(["answered", "cancelled", "unknown"])
 const REPLY_ACK_CODES = new Set<ReplyAckCode>(["consumed", "expired", "not_found"])
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -246,6 +271,23 @@ function isVerdictCode(value: unknown): value is AskVerdictCode {
   return isString(value) && VERDICT_CODES.has(value as AskVerdictCode)
 }
 
+function isClosedOutcome(value: unknown): value is AskClosedOutcome {
+  return isString(value) && CLOSED_OUTCOMES.has(value as AskClosedOutcome)
+}
+
+function isAskClosedAnswer(value: unknown): value is AskClosedAnswer {
+  if (!isRecord(value)) return false
+  if (typeof value.questionIndex !== "number" || !Number.isInteger(value.questionIndex) || value.questionIndex < 0) {
+    return false
+  }
+  if (value.selected !== undefined && (!Array.isArray(value.selected) || !value.selected.every(isString))) {
+    return false
+  }
+  if (value.answer !== undefined && value.answer !== null && !isString(value.answer)) return false
+  if (value.notes !== undefined && !isString(value.notes)) return false
+  return true
+}
+
 /** A version this build reads: current or older, never a newer shape it cannot know. */
 function isFrameVersion(value: unknown): boolean {
   return (
@@ -291,6 +333,17 @@ export function decodePluginFrame(raw: string): PluginFrame | undefined {
       if (parsed.code !== undefined && !isVerdictCode(parsed.code)) return undefined
       if (parsed.reason !== undefined && !isString(parsed.reason)) return undefined
       return parsed as unknown as AskVerdictFrame
+    case "ask.closed":
+      if (!isString(parsed.instanceId) || !isString(parsed.toolCallId)) return undefined
+      if (!isClosedOutcome(parsed.outcome)) return undefined
+      if (
+        parsed.answers !== undefined &&
+        (!Array.isArray(parsed.answers) || !parsed.answers.every(isAskClosedAnswer))
+      ) {
+        return undefined
+      }
+      if (typeof parsed.closedAt !== "number") return undefined
+      return parsed as unknown as AskClosedFrame
     case "settled":
       if (!isString(parsed.instanceId) || !isString(parsed.noticeId)) return undefined
       if (!isString(parsed.sessionId) || !isString(parsed.machine) || !isString(parsed.cwd)) return undefined
