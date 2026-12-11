@@ -26,9 +26,10 @@ last frame acknowledged: ping
 | `revoked (unauthorized)` | the relay never accepted this token | fix `PISIG_TOKEN`; check the relay's `auth.rejected` line |
 | `not configured` | no pair anywhere | [configuration](configuration.md) |
 
-`last frame acknowledged` is how far the socket got: `hello.ok` means authenticated,
-`session` means the relay knows the session, `ping` means it is still alive. An empty value
-means the relay never answered the first frame.
+`last frame acknowledged` is the last frame the relay sent this session: `hello.ok` means
+the relay authenticated the session, `ping` means it is still alive, and `ask.answer`,
+`reply` or `revoked` mean one of those arrived. `(none)` means the relay never answered the
+first frame.
 
 ## No message arrived
 
@@ -131,7 +132,7 @@ unknown thread), `reply.refused` with `reason` (`question_message`, `already_con
 
 | Symptom | Line to look at | Meaning |
 | --- | --- | --- |
-| message still looks pending after you answered in the terminal | `ask.closed` (plugin) then `ask.edit` (relay) | the plugin waits for `tool_result`; if it never arrives, `ask.closed` with `outcome: "unknown"` degrades the edit to a status-only one |
+| message still looks pending after you answered in the terminal | `ask.closed` (plugin) then `ask.edit` (relay) | the plugin waits for `tool_result`; if it never arrives, `ask.closed` with `outcome: "unknown"` degrades the edit to a status-only one and moves the record to `expired`, because `answered-terminal` promises answers the relay never got |
 | click does nothing | `ask.click.stale` / `ask.click.offline` | the state is no longer `pending`, or the instance is not live; the click gets an ephemeral note |
 | "already answered" after you answered in Slack | `ask.verdict` with `ok: false`, `code: "not_found"` | the terminal won the race; the message is edited to say so |
 | modal submit refused with a per-question error | no relay line at all | a question is unanswered; Slack re-opens the modal on the same view |

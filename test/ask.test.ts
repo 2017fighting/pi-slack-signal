@@ -365,6 +365,9 @@ describe("submitting an answer from the modal", () => {
     expect(harness.slack.ephemerals[0]!.channel).toBe(post.channel)
     expect(harness.slack.ephemerals[0]!.text.toLowerCase()).toContain("already answered")
 
+    // The edit names the state the store recorded, so a log reader and the store agree.
+    expect(harness.logLines.some((l) => l.event === "ask.edit" && l.state === "answered-terminal")).toBe(true)
+
     // Later click on the same card opens no modal and sends nothing to pi.
     const staleClick = await harness.clickAnswer(0)
     expect(staleClick.acked).toBe(true)
