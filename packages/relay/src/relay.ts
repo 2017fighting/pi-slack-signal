@@ -98,11 +98,6 @@ export function createRelay(options: RelayOptions): Relay {
     string,
     { notice: NoticeRecord; replyTs: string; userId: string; text: string }
   >()
-  /** What each posted notice rendered, so its Continued and expired edits keep the body. */
-  const pendingNotices = new Map<
-    string,
-    { machine: string; cwd: string; text: string; truncated: boolean }
-  >()
   const store = options.store
   const slack = options.slack
 
@@ -257,18 +252,16 @@ export function createRelay(options: RelayOptions): Relay {
       noticeId: frame.noticeId,
       instanceId: frame.instanceId,
       sessionId: frame.sessionId,
+      machine: frame.machine,
+      cwd: frame.cwd,
       channel: posted.channel,
       ts: posted.ts,
       status: frame.status,
+      text: frame.text,
+      truncated: frame.truncated,
       state: "settled",
       settledAt: frame.settledAt,
       updatedAt: now(),
-    })
-    pendingNotices.set(frame.noticeId, {
-      machine: frame.machine,
-      cwd: frame.cwd,
-      text: frame.text,
-      truncated: frame.truncated,
     })
     log("post", {
       instanceId: frame.instanceId,
@@ -389,25 +382,24 @@ export function createRelay(options: RelayOptions): Relay {
       return
     }
 
-    const render = pendingNotices.get(notice.noticeId)
     const shortSessionId = notice.sessionId.slice(0, 8)
     await slack.updateMessage({
       channel: notice.channel,
       ts: notice.ts,
       text: continuedNoticeText({
         status: notice.status,
-        machine: render?.machine ?? "",
+        machine: notice.machine,
         shortSessionId,
         reply: pending?.text ?? "",
       }),
       blocks: continuedNoticeBlocks({
         status: notice.status,
-        machine: render?.machine ?? "",
-        cwd: render?.cwd ?? "",
+        machine: notice.machine,
+        cwd: notice.cwd,
         shortSessionId,
         reply: pending?.text ?? "",
-        text: render?.text ?? "",
-        truncated: render?.truncated ?? false,
+        text: notice.text,
+        truncated: notice.truncated,
       }),
     })
     log("reply.accepted", {
@@ -418,7 +410,6 @@ export function createRelay(options: RelayOptions): Relay {
       ts: notice.ts,
       replyTs: pending?.replyTs,
     })
-    pendingNotices.delete(notice.noticeId)
   }
 
   async function handleInteraction(interaction: SlackInteraction, ack: SlackAck): Promise<void> {

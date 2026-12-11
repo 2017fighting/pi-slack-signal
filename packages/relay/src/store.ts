@@ -68,9 +68,14 @@ export interface NoticeRecord {
   noticeId: string
   instanceId: string
   sessionId: string
+  machine: string
+  cwd: string
   channel: string
   ts: string
   status: "completed" | "aborted"
+  /** The run's final text as posted, so an edit can keep the body it replaced. */
+  text: string
+  truncated: boolean
   state: "settled" | "continued"
   /** The accepted reply's first line, kept so the DM edit can show it. */
   reply?: string

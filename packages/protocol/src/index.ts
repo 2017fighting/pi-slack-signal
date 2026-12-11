@@ -142,13 +142,6 @@ export interface ReplyFrame extends FrameBase {
   text: string
 }
 
-/** The session is over: nothing under it accepts a reply any more. */
-export interface SessionEndFrame extends FrameBase {
-  type: "session.end"
-  instanceId: string
-  sessionId: string
-}
-
 /**
  * Why a reply was refused. `expired` covers both a running instance and a
  * finished session: from the notice's point of view the one-shot chance is gone.
@@ -178,7 +171,6 @@ export type PluginFrame =
   | AskOpenFrame
   | AskVerdictFrame
   | SettledFrame
-  | SessionEndFrame
   | ReplyAckFrame
   | PongFrame
 
@@ -193,7 +185,6 @@ const PLUGIN_TYPES = new Set([
   "ask.open",
   "ask.verdict",
   "settled",
-  "session.end",
   "reply.ack",
   "pong",
 ])
@@ -290,9 +281,6 @@ export function decodePluginFrame(raw: string): PluginFrame | undefined {
       if (!isString(parsed.text) || typeof parsed.truncated !== "boolean") return undefined
       if (typeof parsed.settledAt !== "number") return undefined
       return parsed as unknown as SettledFrame
-    case "session.end":
-      if (!isString(parsed.instanceId) || !isString(parsed.sessionId)) return undefined
-      return parsed as unknown as SessionEndFrame
     case "reply.ack":
       if (!isString(parsed.instanceId) || !isString(parsed.noticeId) || !isString(parsed.replyId)) return undefined
       if (typeof parsed.ok !== "boolean") return undefined

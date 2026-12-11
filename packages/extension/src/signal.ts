@@ -12,7 +12,6 @@ import {
   type ReplyAckCode,
   type ReplyAckFrame,
   type ReplyFrame,
-  type SessionEndFrame,
   type SettledFrame,
   type SessionFrame,
 } from "@pi-slack-signal/protocol"
@@ -332,17 +331,12 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
   })
 
   pi.on("session_shutdown", () => {
-    if (connected && sessionId) {
-      const frame: SessionEndFrame = { v: FRAME_VERSION, type: "session.end", instanceId, sessionId }
-      send(frame)
-      logger.info("session.end", { instanceId, sessionId })
-    }
     controller.stop()
   })
 
   pi.on("agent_settled", async (event, ctx) => {
-    if (ctx.mode !== "tui" || !connected || !current) return
     running = false
+    if (ctx.mode !== "tui" || !connected || !current) return
     const notice = settledNotice(ctx, event.aborted)
     const frame: SettledFrame = {
       v: FRAME_VERSION,

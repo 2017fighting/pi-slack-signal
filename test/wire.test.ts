@@ -9,7 +9,7 @@ afterEach(async () => {
 })
 
 /** The spec's contract table, and nothing else. */
-const PLUGIN_FRAMES = ["hello", "session", "ask.open", "ask.verdict", "settled", "session.end", "reply.ack", "pong"]
+const PLUGIN_FRAMES = ["hello", "session", "ask.open", "ask.verdict", "settled", "reply.ack", "pong"]
 const RELAY_FRAMES = ["hello.ok", "ask.answer", "reply", "ping"]
 
 describe("the wire", () => {
