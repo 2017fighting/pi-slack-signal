@@ -1,0 +1,16 @@
+{
+  "name": "@pi-slack-signal/extension",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "pi": {
+    "extensions": ["./src/index.ts"]
+  },
+  "dependencies": {
+    "@pi-slack-signal/core": "*",
+    "@pi-slack-signal/protocol": "*"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  }
+}
