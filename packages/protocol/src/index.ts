@@ -396,7 +396,7 @@ export function decodePluginFrame(raw: string): PluginFrame | undefined {
       if (typeof parsed.endedAt !== "number") return undefined
       return parsed as unknown as SessionEndFrame
     case "pong":
-      return parsed as unknown as PongFrame
+      return typeof parsed.at === "number" ? (parsed as unknown as PongFrame) : undefined
     default:
       return undefined
   }
