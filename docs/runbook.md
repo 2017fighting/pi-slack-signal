@@ -1,0 +1,151 @@
+# Runbook: the bridge is not doing what it should
+
+Start at `/signal:status` in the pi terminal that is not working. It answers without a
+socket, a relay or a Slack call, because it is what you have when none of those work:
+
+```
+pi-slack-signal 0.1.0
+configured: yes (from environment, /home/me/.pi/agent/pi-slack-signal.json)
+relay: ws://relay.example:7777/ext (token [redacted])
+machine: dev-box
+instance: dev-box:4b1c…
+session: a1b2c3d4…
+state: connected
+last frame acknowledged: ping
+```
+
+`state` is the first thing to read:
+
+| `state` | Meaning | Next |
+| --- | --- | --- |
+| `connected` | the relay acknowledged this session | the fault is after the socket: go to [the message stages](#no-message-arrived) |
+| `stale (not connected)` | configured, but no live socket | [socket](#1-socket) |
+| `off (PISIG_ENABLED=false)` | the configured default is off | `/signal:on`, or unset `PISIG_ENABLED` |
+| `off (… /signal:off)` | this session was switched off on purpose | `/signal:on` |
+| `revoked (token_rotated)` | the relay rotated this token away | [rotate PISIG_TOKEN](slack-app.md#token-rotation) |
+| `revoked (unauthorized)` | the relay never accepted this token | fix `PISIG_TOKEN`; check the relay's `auth.rejected` line |
+| `not configured` | no pair anywhere | [configuration](configuration.md) |
+
+`last frame acknowledged` is how far the socket got: `hello.ok` means authenticated,
+`session` means the relay knows the session, `ping` means it is still alive. An empty value
+means the relay never answered the first frame.
+
+## No message arrived
+
+The path a DM takes has four stages, and each one has a line or a command that says whether
+it happened. Walk them in order and stop at the first that failed.
+
+### 1. Socket
+
+Does the plugin reach the relay at all?
+
+```sh
+tail -f ~/.pi/agent/pi-slack-signal.log   # the plugin's lines
+```
+
+| Looking for | Means |
+| --- | --- |
+| `signal.disabled` | nothing is configured; `reason` names the missing variable or file |
+| `connect.start` | a dial was attempted; its `url` is the one tried, token redacted |
+| `connect.ok` | the relay authenticated the session |
+| `connect.error` / `connect.closed` with `code: 4401` | credential refused; `connection.refused` follows and retries stop |
+| `connection.revoked` | the relay rotated this token away; `reason` says so |
+| nothing at all | the extension is not loaded, or the session is not a `tui` |
+
+On the relay side (its own stdout, one JSON object per line):
+
+| Looking for | Means |
+| --- | --- |
+| `relay.listening` | the relay is up |
+| `connect` | a `hello` passed the token check |
+| `auth.rejected` | a token the relay does not know |
+| `auth.revoked` | a token an operator rotated away |
+| `frame.rejected` | the peer spoke a frame this build refuses (version or shape) |
+
+A relay you cannot reach at all: check `curl http://<relay>:<port>/healthz`. `200` with
+`"valkey":"ok"` means the relay and its store are alive, so the fault is the network path or
+the URL. `503` with `"valkey":"down"` means the relay is up and every decision is
+unavailable: fix Valkey first, because nothing else can work.
+
+### 2. Session
+
+Did the relay learn which session it is mirroring?
+
+The relay logs `session` with `instanceId`, `sessionId`, `machine` and `cwd`. Its presence
+record is `pisig:presence:<instanceId>` in Valkey (db 4, 90 s TTL, refreshed by every
+`pong`). When it is missing, the relay treats the instance as gone and refuses answers with
+an ephemeral "not currently connected".
+
+```sh
+redis-cli -u "$VALKEY_URL" -n 4 --scan --pattern 'pisig:presence:*'
+```
+
+An instance that goes silent past 45 s is swept: the relay logs `presence.stale`, edits its
+pending messages to `Session ended` (`ask.expire`) and removes the record. A reconnect inside
+the window re-announces each posted questionnaire under the same `toolCallId`, so no question
+is lost and no duplicate is posted.
+
+### 3. Post
+
+Did the plugin send a frame, and did the relay try to post it?
+
+| Line | Side | Meaning |
+| --- | --- | --- |
+| `settled` | plugin | the run ended and its `settled` frame went out |
+| `ask.open` | plugin | a questionnaire passed its delay and was mirrored |
+| `ask.cancelled` | plugin | it closed in the terminal before the delay, so nothing was sent |
+| `post` | relay | the notice reached Slack; `ts` is the message |
+| `ask.post` | relay | the question reached Slack; `ts` is the message |
+| `post.skipped` / `ask.post.skipped` | relay | Slack was unreachable (`slack_unavailable`), or the message already exists (`state`) |
+| `ask.reopen` | relay | a reconnect restored an expired message on the same `ts` |
+| `slack.retry` | relay | rate-limited or transient; `waitMs` is the wait |
+| `slack.failed` | relay | the call gave up; `reason` says `rate_limited`, `transient` or `permanent` |
+
+A `post` line with no DM in Slack means the wrong DM: the relay opens the conversation with
+`PISIG_ALLOWED_USER` and remembers it under `pisig:dm:<userId>`.
+
+```sh
+redis-cli -u "$VALKEY_URL" -n 4 get "pisig:dm:<userId>"
+```
+
+### 4. Slack API
+
+The relay got as far as calling Slack and the message is still not there.
+
+- `slack.failed` with `reason: "permanent"` — Slack refused and a retry would only repeat it.
+  The usual causes are a bot token from another workspace (`not_in_channel`, `channel_not_found`)
+  and a message that breaks a Slack limit. The relay already keeps every post inside Slack's
+  block and character caps, so this is almost always the token.
+- `slack.failed` with `reason: "rate_limited"` after every attempt — Slack is throttling the
+  app, not the message; the next post will go through.
+- No `post` and no `slack.*` line — the frame never reached the relay: go back to
+  [socket](#1-socket).
+
+Then check the app itself: **Event Subscriptions** on (for a reply to arrive), Socket Mode on,
+the app installed to the workspace. A reply that arrives but is refused is a different fault,
+and the relay names it: `reply.ignored` (not the allowlisted user, not a thread reply, or an
+unknown thread), `reply.refused` with `reason` (`question_message`, `already_continued`,
+`gone`, `notice_missing`).
+
+## A decision that went wrong
+
+| Symptom | Line to look at | Meaning |
+| --- | --- | --- |
+| message still looks pending after you answered in the terminal | `ask.closed` (plugin) then `ask.edit` (relay) | the plugin waits for `tool_result`; if it never arrives, `ask.closed` with `outcome: "unknown"` degrades the edit to a status-only one |
+| click does nothing | `ask.click.stale` / `ask.click.offline` | the state is no longer `pending`, or the instance is not live; the click gets an ephemeral note |
+| "already answered" after you answered in Slack | `ask.verdict` with `ok: false`, `code: "not_found"` | the terminal won the race; the message is edited to say so |
+| modal submit refused with a per-question error | no relay line at all | a question is unanswered; Slack re-opens the modal on the same view |
+| two answers to one question | impossible by design | the plugin is the gate for questions, the store's compare-and-swap for notices |
+
+## Logs
+
+Both processes write one JSON object per line. The plugin writes to
+`$PI_CODING_AGENT_DIR/pi-slack-signal.log` (or beside `PISIG_STATE_FILE`), the relay to
+stdout. Every line has `ts`, `level`, `event` and `source`, plus the fields named above. Each
+process registers every token it knows with the logger as a secret, so a token is replaced
+with `[redacted]` wherever it would otherwise appear.
+
+```sh
+jq -c 'select(.event|test("ask|post|reply|revoked|stale|failed"))' \
+  ~/.pi/agent/pi-slack-signal.log
+```
