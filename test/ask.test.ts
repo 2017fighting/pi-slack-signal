@@ -333,4 +333,56 @@ describe("submitting an answer from the modal", () => {
     expect(harness.slack.updates).toHaveLength(0)
     expect(harness.frames.some((f) => f.frame.type === "ask.answer")).toBe(false)
   })
+
+  test("a not_found refusal edits the DM to Already answered, acks within Slack's window, and posts one ephemeral note", async () => {
+    harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    const handle = harness.openQuestion({ toolCallId: "call-refused-1", questions: singleSelectQuestion })
+    await harness.waitForPosts(1)
+    await harness.clickAnswer(0)
+
+    // The terminal closes the questionnaire before the Slack submit arrives.
+    handle.closeFromTerminal()
+
+    const ack = await harness.submitModal({ optionIndex: 0 })
+    expect(ack.acked).toBe(true)
+    expect(ack.response).toBeUndefined()
+    // Slack's interactive acknowledgement window is 3000 ms.
+    expect(ack.elapsedMs).toBeLessThan(3000)
+
+    await harness.waitForUpdates(1)
+    await harness.waitForEphemerals(1)
+
+    const verdict = harness.frames.find((f) => f.frame.type === "ask.verdict")?.frame as unknown as Record<
+      string,
+      unknown
+    >
+    expect(verdict).toMatchObject({
+      v: 1,
+      type: "ask.verdict",
+      toolCallId: "call-refused-1",
+      ok: false,
+      code: "not_found",
+    })
+
+    const post = harness.slack.posts[0]!
+    const update = harness.slack.updates[0]!
+    expect(update.channel).toBe(post.channel)
+    expect(update.ts).toBe(post.ts)
+    const editedText = harness.updateTexts()[0]!
+    expect(editedText).toContain("Already answered")
+    expect(findButtons(update.blocks)).toHaveLength(0)
+
+    expect(harness.slack.ephemerals).toHaveLength(1)
+    expect(harness.slack.ephemerals[0]!.channel).toBe(post.channel)
+    expect(harness.slack.ephemerals[0]!.text.toLowerCase()).toContain("already answered")
+
+    // Later click on the same card opens no modal and sends nothing to pi.
+    const staleClick = await harness.clickAnswer(0)
+    expect(staleClick.acked).toBe(true)
+    expect(harness.slack.modals).toHaveLength(1)
+    expect(harness.slack.ephemerals).toHaveLength(2)
+  })
 })

@@ -88,6 +88,7 @@ export interface Harness {
   dropConnections(): void
   waitForPosts(count: number): Promise<void>
   waitForUpdates(count: number): Promise<void>
+  waitForEphemerals(count: number): Promise<void>
   postTexts(): string[]
   updateTexts(): string[]
   extensionLog(): LogLine[]
@@ -239,6 +240,7 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
     dropConnections: () => relay.dropConnections(),
     waitForPosts: (count) => waitUntil(() => slack.posts.length >= count, `${count} Slack post(s)`),
     waitForUpdates: (count) => waitUntil(() => slack.updates.length >= count, `${count} Slack update(s)`),
+    waitForEphemerals: (count) => waitUntil(() => slack.ephemerals.length >= count, `${count} Slack ephemeral(s)`),
     postTexts: () => slack.posts.map((post) => [post.text, ...flatBlocks(post.blocks)].join("\n")),
     updateTexts: () => slack.updates.map((upd) => [upd.text, ...flatBlocks(upd.blocks)].join("\n")),
     extensionLog: () => readLog(logFile),
