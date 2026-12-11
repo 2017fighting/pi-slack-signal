@@ -213,7 +213,7 @@ export function noticeText(input: {
  * that carries it. Returned as lines rather than a block so the caller can pack
  * them into Slack's section cap without cutting a question in half.
  */
-export function questionLines(q: AskQuestion): string[] {
+function questionLines(q: AskQuestion): string[] {
   const head = [
     `*${q.question}*`,
     ...q.options.map((opt) => `• *${opt.label}*${opt.description ? `: ${opt.description}` : ""}`),

@@ -23,6 +23,14 @@ bun run packages/relay/src/main.ts
 The plugin's socket is the relay's only inbound path. A bad token is refused with close code
 `4401` and logged as `auth.rejected`; an unknown frame is refused with `4406`.
 
+## Frames
+
+Both sides speak versioned JSON frames, append-only. The current version is `2`, which
+added an optional `preview` body to an ask option so a questionnaire's markdown travels
+inside `ask.open` instead of a frame of its own. A reader accepts versions `1` through `2`
+— an older frame is a valid subset of the newer shape — and refuses anything newer, because
+a shape it cannot know is worse guessed at than refused.
+
 ## Logs
 
 One JSON object per line, on stdout. Every transition is a line: `relay.listening`,
