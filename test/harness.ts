@@ -4,7 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createRelay, type Relay } from "../packages/relay/src/relay.ts"
 import { createSignal, type SignalController } from "../packages/extension/src/signal.ts"
-import type { LogLine } from "../packages/core/src/log.ts"
+import type { LogLine } from "@pi-slack-signal/core"
 import type { SlackPost, SlackSurface } from "../packages/relay/src/slack.ts"
 import type { Store } from "../packages/relay/src/store.ts"
 import { memoryStore } from "../packages/relay/src/store.ts"
@@ -73,7 +73,7 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
     store,
     slack,
     onFrame: (direction, frame) => frames.push({ direction, frame }),
-    log: {
+    logger: {
       write: (line) => logLines.push(line),
     },
   })
