@@ -161,7 +161,28 @@ export interface Harness {
   postTexts(): string[]
   updateTexts(): string[]
   extensionLog(): LogLine[]
+  /**
+   * A second pi session on the same machine, dialling the same relay with its
+   * own instance. It has its own host, its own questions and its own answers,
+   * and nothing it does can answer the first session's message.
+   */
+  secondSession(): SessionRig
   close(): Promise<void>
+}
+
+/** One pi process driving the bridge, so two can be driven side by side. */
+export interface SessionRig {
+  readonly sessionId: string
+  startSession(mode?: string): void
+  readonly instanceId: string
+  /** Every user message this session injected. */
+  readonly userMessages: InjectedUserMessage[]
+  /** The external answer this session's question plugin accepted, if it won. */
+  readonly emittedAnswers: Array<Record<string, unknown>>
+  openQuestion(input: { toolCallId: string; questions: AskPromptQuestion[] }): OpenQuestionHandle
+  /** Answer a question by its `toolCallId`, whichever Slack message carries it. */
+  signal(): SignalController
+  stop(): void
 }
 
 export interface PausedCall {
@@ -238,6 +259,22 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
     logFile,
     resultWaitMs: options.resultWaitMs,
   })
+
+  const secondary = () => {
+    const host2 = fakePiHost({ cwd: options.cwd ?? "/workspace/demo", sessionId: "b2c3d4e5-0000-4000-8000-000000000001" })
+    const controller2 = createSignal(host2.pi, {
+      env: {
+        PISIG_URL: relay.url,
+        PISIG_MACHINE: "dev-box",
+        ...options.env,
+        ...(options.env && "PISIG_TOKEN" in options.env ? {} : { PISIG_TOKEN: TEST_TOKEN }),
+      },
+      logFile,
+      resultWaitMs: options.resultWaitMs,
+    })
+    return { host: host2, controller: controller2 }
+  }
+  const dynamic: Array<{ host: FakePiHost; controller: SignalController }> = []
 
   const dispatchInteraction = async (interaction: SlackInteraction): Promise<AckResult> => {
     const started = Date.now()
@@ -349,8 +386,25 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
     postTexts: () => slack.posts.map((post) => [post.text, ...flatBlocks(post.blocks)].join("\n")),
     updateTexts: () => slack.updates.map((upd) => [upd.text, ...flatBlocks(upd.blocks)].join("\n")),
     extensionLog: () => readLog(logFile),
+    secondSession: () => {
+      const { host: host2, controller: controller2 } = secondary()
+      dynamic.push({ host: host2, controller: controller2 })
+      return {
+        sessionId: "b2c3d4e5-0000-4000-8000-000000000001",
+        startSession: (mode = "tui") => host2.startSession(mode),
+        get instanceId() {
+          return controller2.instanceId
+        },
+        userMessages: host2.userMessages,
+        emittedAnswers: host2.emittedAnswers,
+        openQuestion: (input) => host2.openQuestion(input),
+        signal: () => controller2,
+        stop: () => controller2.stop(),
+      }
+    },
     close: async () => {
       controller.stop()
+      for (const { controller: extra } of dynamic) extra.stop()
       await relay.close()
       rmSync(agentDir, { recursive: true, force: true })
     },

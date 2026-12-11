@@ -312,3 +312,96 @@ describe("a Slack call that fails", () => {
     expect(harness.postTexts()[0]).toContain("the next run still works")
   })
 })
+
+describe("a missing key", () => {
+  test("a click on a message whose record expired answers ephemerally instead of erroring", async () => {
+    harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    harness.openQuestion({ toolCallId: "call-gone-1", questions: singleQuestion })
+    await harness.waitForPosts(1)
+    const post = harness.slack.posts[0]!
+
+    // Let a modal open while the record still exists, so the submission that
+    // follows is the one a slow human produces.
+    await harness.clickAnswer(0)
+    expect(harness.slack.modals).toHaveLength(1)
+
+    // Then the seven-day TTL takes the record, and the modal's submit lands.
+    const realGetQuestion = harness.store.getQuestion.bind(harness.store)
+    harness.store.getQuestion = async (toolCallId) =>
+      toolCallId === "call-gone-1" ? undefined : realGetQuestion(toolCallId)
+
+    const ack = await harness.submitModal({ optionIndex: 0 })
+    expect(ack.acked).toBe(true)
+    await Bun.sleep(60)
+    expect(harness.emittedAnswers).toHaveLength(0)
+    expect(harness.slack.updates).toHaveLength(0)
+
+    // And a click on the button the message still carries answers ephemerally.
+    await harness.clickAnswer(0)
+    await harness.waitForEphemerals(1)
+    const note = harness.slack.ephemerals[0]!
+    expect(note.channel).toBe(post.channel)
+    expect(note.text).toContain("no longer available")
+    expect(harness.slack.modals).toHaveLength(1)
+  })
+})
+
+describe("two pi processes on one machine", () => {
+  test("register as two live instances, and each one's messages and answers stay with its own session", async () => {
+    harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" } })
+    const second = harness.secondSession()
+
+    harness.startSession("tui")
+    second.startSession("tui")
+    await waitUntil(
+      () => harness!.frames.filter((f) => f.frame.type === "session").length >= 2,
+      "both sessions to connect",
+    )
+
+    // Two presence records, not one: the machine is not the instance.
+    expect(harness.signal().instanceId).not.toBe(second.instanceId)
+    const live = await harness.store.listPresence()
+    expect(live.map((p) => p.instanceId).sort()).toEqual([harness.signal().instanceId, second.instanceId].sort())
+
+    const firstQ = harness.openQuestion({ toolCallId: "call-proc-a", questions: singleQuestion })
+    const secondQ = second.openQuestion({
+      toolCallId: "call-proc-b",
+      questions: [
+        {
+          question: "Which branch?",
+          header: "Branch",
+          multiSelect: false,
+          options: [{ label: "main", description: "Ship it.", hasPreview: false }],
+        },
+      ],
+    })
+    await harness.waitForPosts(2)
+
+    // Each message names its own short session id, so they can be told apart.
+    const texts = harness.postTexts()
+    expect(texts[0]).toContain(harness.shortSessionId)
+    expect(texts[1]).toContain(second.sessionId.slice(0, 8))
+
+    // Answering the second session's message reaches the second session only.
+    await harness.clickAnswer(1)
+    await harness.submitModal({ optionIndex: 0 })
+    await harness.waitForUpdates(1)
+
+    expect(secondQ.externalAnswer).toMatchObject({ toolCallId: "call-proc-b" })
+    expect(firstQ.externalAnswer).toBeUndefined()
+    expect(second.emittedAnswers).toHaveLength(1)
+    expect(harness.emittedAnswers).toHaveLength(0)
+
+    // Ending one session leaves the other's message answerable.
+    second.stop()
+    await Bun.sleep(80)
+    expect(await harness.store.getPresence(second.instanceId)).toBeUndefined()
+    expect(await harness.store.getPresence(harness.signal().instanceId)).toBeDefined()
+
+    await harness.clickAnswer(0)
+    expect(harness.slack.modals.at(-1)!.view.private_metadata).toBe("call-proc-a")
+  })
+})
