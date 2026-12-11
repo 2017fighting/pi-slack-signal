@@ -73,6 +73,8 @@ export const SERVER_VERSION = "0.1.0"
 export const HEARTBEAT_MS = 15_000
 /** How long a silent instance stays in the store before it is treated as gone. */
 export const HEARTBEAT_GRACE_MS = 45_000
+/** How long `/healthz` waits for the store before it reports it as down. */
+export const HEALTH_PING_TIMEOUT_MS = 1_000
 
 export interface RelayOptions {
   port?: number
@@ -957,10 +959,18 @@ export function createRelay(options: RelayOptions): Relay {
    * degraded relay, because every decision lives there.
    */
   async function healthResponse(): Promise<Response> {
-    const valkey = await store
-      .ping()
-      .then(() => "ok" as const)
-      .catch(() => "down" as const)
+    // A store that hangs must not hang the probe: the platform reads a timeout
+    // as a dead process and restarts a relay that is only waiting on Valkey.
+    const valkey = await Promise.race([
+      store.ping().then(
+        () => "ok" as const,
+        () => "down" as const,
+      ),
+      new Promise<"down">((resolve) => {
+        const timer = setTimeout(() => resolve("down"), HEALTH_PING_TIMEOUT_MS)
+        timer.unref?.()
+      }),
+    ])
     const body = {
       status: valkey === "ok" ? "ok" : "degraded",
       version: SERVER_VERSION,

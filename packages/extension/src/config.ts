@@ -12,8 +12,11 @@ export interface SignalConfig {
   token: string
 }
 
-/** Where the pair came from, so `/signal:status` can say which source won. */
-export type ConfigSource = "environment" | "file"
+/**
+ * Where the pair came from, so `/signal:status` can say which source won. Each
+ * value is read on its own, so one from each is a real, supported state.
+ */
+export type ConfigSource = "environment" | "file" | "mixed"
 
 export type ConfigState =
   | { kind: "configured"; config: SignalConfig; source: ConfigSource; file?: string }
@@ -61,10 +64,15 @@ function readConfigFile(path: string): Partial<SignalConfig> | undefined {
 export function readConfig(env: Environment = process.env): ConfigState {
   const path = configFile(env)
   const file = readConfigFile(path)
-  const url = env.PISIG_URL?.trim() || file?.url?.trim()
-  const token = env.PISIG_TOKEN?.trim() || file?.token?.trim()
-  const source: ConfigSource =
-    env.PISIG_URL?.trim() && env.PISIG_TOKEN?.trim() ? "environment" : "file"
+  const envUrl = env.PISIG_URL?.trim()
+  const envToken = env.PISIG_TOKEN?.trim()
+  const url = envUrl || file?.url?.trim()
+  const token = envToken || file?.token?.trim()
+  // Each value knows where it came from; the pair is reported as whichever
+  // source both came from, and as mixed when one came from each.
+  const urlFrom: ConfigSource = envUrl ? "environment" : "file"
+  const tokenFrom: ConfigSource = envToken ? "environment" : "file"
+  const source: ConfigSource = urlFrom === tokenFrom ? urlFrom : "mixed"
 
   if (!url && !token) {
     return { kind: "unconfigured", reason: `PISIG_URL and PISIG_TOKEN are not set, and ${path} has neither` }

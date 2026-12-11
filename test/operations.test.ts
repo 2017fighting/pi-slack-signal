@@ -188,6 +188,22 @@ describe("a config file", () => {
     await harness.waitForPosts(1)
   })
 
+  test("names a pair that came from each source", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pisig-config-"))
+    dirs.push(dir)
+    const configPath = join(dir, "pi-slack-signal.json")
+    writeFileSync(configPath, JSON.stringify({ token: TEST_TOKEN }))
+
+    // The URL from the environment, the token from the file: a supported state,
+    // and the report says so rather than claiming one source for both.
+    harness = await startHarness({ env: { PISIG_CONFIG: configPath, PISIG_TOKEN: undefined } })
+    await harness.commands.run("signal:status")
+
+    const text = statusText(harness)
+    expect(text).toContain("configured: yes (from mixed")
+    expect(text).not.toContain(TEST_TOKEN)
+  })
+
   test("environment variables win over the file", async () => {
     const dir = mkdtempSync(join(tmpdir(), "pisig-config-"))
     dirs.push(dir)
