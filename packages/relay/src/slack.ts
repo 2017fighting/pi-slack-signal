@@ -212,7 +212,7 @@ export function noticeBlocks(input: {
   text: string
   truncated: boolean
 }): unknown[] {
-  const body = clamp(input.text)
+  const body = clampBody(input.text)
   const status = input.status === "completed" ? "completed" : "aborted"
   const blocks: unknown[] = [
     {
@@ -262,10 +262,10 @@ export function continuedNoticeBlocks(input: {
           ` — replied to a *pi run ${input.status}*`,
       },
     },
-    { type: "section", text: { type: "mrkdwn", text: clamp(`> ${firstLine(input.reply)}`) } },
+    { type: "section", text: { type: "mrkdwn", text: truncatePlain(`> ${firstLine(input.reply)}`, SLACK_SECTION_LIMIT) } },
   ]
 
-  const body = clamp(input.text)
+  const body = clampBody(input.text)
   if (body.length > 0) blocks.push({ type: "section", text: { type: "mrkdwn", text: body } })
   if (input.truncated) blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: TRUNCATED }] })
   return blocks
@@ -291,7 +291,7 @@ export function noticeText(input: {
 }): string {
   return [
     `pi run ${input.status} · ${input.machine} · ${input.shortSessionId}`,
-    clamp(input.text),
+    clampBody(input.text),
     input.truncated ? TRUNCATED : "",
   ]
     .filter(Boolean)
@@ -904,8 +904,16 @@ function truncatePlain(text: string, limit: number): string {
 /**
  * Slack rejects a section over its own cap whatever the plugin allows, so the
  * relay clamps as a defence: a misconfigured `PISIG_NOTICE_CHARS` costs the
- * tail of one message, never the whole notice.
+ * tail of one message, never the whole notice. The marker travels inside the
+ * clamped text, so a cut this side made is never silent either.
  */
+function clampBody(text: string): string {
+  if (text.length <= SLACK_SECTION_LIMIT) return text
+  const marker = `\n${MESSAGE_TRUNCATED}`
+  return `${text.slice(0, Math.max(0, SLACK_SECTION_LIMIT - marker.length))}${marker}`
+}
+
+/** The same cap for a question card, where the question text is the only content cut. */
 function clamp(text: string): string {
   return text.length <= SLACK_SECTION_LIMIT ? text : text.slice(0, SLACK_SECTION_LIMIT)
 }
