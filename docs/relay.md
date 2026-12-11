@@ -23,6 +23,7 @@ bun run packages/relay/src/main.ts
 The plugin's socket is the relay's only inbound path. A bad token is refused with close code
 `4401` and logged as `auth.rejected`; an unknown frame is refused with `4406`.
 
+<<<<<<< HEAD
 ## Frames
 
 Both sides speak versioned JSON frames, append-only. The current version is `2`, which
@@ -30,13 +31,37 @@ added an optional `preview` body to an ask option so a questionnaire's markdown 
 inside `ask.open` instead of a frame of its own. A reader accepts versions `1` through `2`
 — an older frame is a valid subset of the newer shape — and refuses anything newer, because
 a shape it cannot know is worse guessed at than refused.
+=======
+## Replying to a settled notice
+
+Every posted notice is written to the store under `pisig:notice:<noticeId>` together with a
+`pisig:thread:<channel>:<ts>` pointer, so a thread reply finds the message it answers and a
+restart loses neither. A DM `message` event is handled as follows:
+
+| Situation | Result |
+| --- | --- |
+| Not the allowlisted user | `reply.ignored`, no Slack call at all |
+| Not a thread reply (a loose DM) | `reply.ignored`, no Slack call |
+| A reply under a question message | `reply.refused`, ephemeral: answers travel through the modal |
+| The notice already took its one reply | `reply.refused`, ephemeral "already continued" |
+| The notice's instance is not live | `reply.refused`, ephemeral `pi is running — this notice has expired` |
+| Otherwise | a `reply` frame to the plugin; the message moves only on its `reply.ack` |
+
+The plugin owns the gate because it is the only side that knows whether this session is still
+sitting on this notice. It acks `ok` after consuming the notice and injecting the reply as a
+user message, or nacks with `expired` (a run started again, or the session no longer holds
+the notice) or `not_found`. Only an `ok` ack edits the message, so the DM never claims a
+continuation that did not happen. The reply text is a user message and is never interpreted
+as a command.
+>>>>>>> origin/integration/pi-slack-signal
 
 ## Logs
 
 One JSON object per line, on stdout. Every transition is a line: `relay.listening`,
 `connect`, `session`, `post`, `ask.post`, `ask.modal.open`, `ask.modal.closed`,
-`ask.answer`, `ask.verdict`, `ask.edit`, `ask.ephemeral`, `auth.rejected`,
-`frame.rejected`, `disconnect`. Both processes register the tokens as secrets with the
+`ask.answer`, `ask.verdict`, `ask.edit`, `ask.ephemeral`, `reply.forwarded`,
+`reply.accepted`, `reply.refused`, `reply.ignored`, `auth.rejected`, `frame.rejected`,
+`disconnect`. Both processes register the tokens as secrets with the
 logger, so a token is replaced with `[redacted]` wherever it would otherwise appear.
 
 ## State
@@ -47,4 +72,7 @@ with a fresh heartbeat, and the relay refreshes that heartbeat from each `pong` 
 The DM's channel id is stored per user, because no channel id exists in configuration: the
 relay opens the conversation itself on the first post. Each open questionnaire's
 question-to-message mapping lives under `pisig:question:<toolCallId>` (7-day TTL), so a
-relay restart between post and answer leaves the `Answer` button working.
+relay restart between post and answer leaves the `Answer` button working. Each notice lives
+under `pisig:notice:<noticeId>` (7-day TTL) with its thread pointer, and the move from
+`settled` to `continued` is a compare-and-swap, so two Slack deliveries of the same reply
+cannot both be accepted.

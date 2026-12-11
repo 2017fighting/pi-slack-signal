@@ -9,6 +9,9 @@ import {
   type AskVerdictFrame,
   type HelloFrame,
   type PongFrame,
+  type ReplyAckCode,
+  type ReplyAckFrame,
+  type ReplyFrame,
   type SettledFrame,
   type SessionFrame,
 } from "@pi-slack-signal/protocol"
@@ -138,6 +141,10 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
   const pendingAsks = new Map<string, PendingAsk>()
   const previews: PreviewCache = new Map()
   const inFlightRequests = new Map<string, string>()
+  /** The notices this session posted, so a reply can be matched to one. */
+  const notices = new Set<string>()
+  /** Whether a run is in progress: a reply is accepted only while it is not. */
+  let running = false
   const unsubscribers: Array<() => void> = []
 
   const clearPendingTimers = (): void => {
@@ -163,6 +170,7 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
     stop() {
       closed = true
       clearPendingTimers()
+      notices.clear()
       for (const unsub of unsubscribers) unsub()
       unsubscribers.length = 0
       socket?.close(1000, "session ended")
@@ -190,6 +198,65 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
   const send = (frame: object): void => {
     if (!socket || socket.readyState !== WebSocket.OPEN) return
     socket.send(JSON.stringify({ v: FRAME_VERSION, ...frame }))
+  }
+
+  /**
+   * One thread reply, forwarded by the relay. The plugin is the gate, because it
+   * is the only side that knows whether this session is still sitting on this
+   * notice: it answers with `reply.ack` and the relay edits the message from it.
+   */
+  const handleReply = (frame: ReplyFrame): void => {
+    const refuse = (code: ReplyAckCode, reason: string): void => {
+      send({
+        v: FRAME_VERSION,
+        type: "reply.ack",
+        instanceId,
+        noticeId: frame.noticeId,
+        replyId: frame.replyId,
+        ok: false,
+        code,
+        reason,
+      } satisfies ReplyAckFrame)
+      logger.info("reply.refused", {
+        instanceId,
+        sessionId,
+        noticeId: frame.noticeId,
+        replyId: frame.replyId,
+        code,
+        reason,
+      })
+    }
+
+    if (closed || frame.instanceId !== instanceId || !notices.has(frame.noticeId)) {
+      refuse("not_found", "no such notice in this session")
+      return
+    }
+    if (running) {
+      refuse("expired", "the run has started again")
+      return
+    }
+
+    // Consume first, so a second reply loses even if it arrives mid-injection.
+    notices.delete(frame.noticeId)
+    send({
+      v: FRAME_VERSION,
+      type: "reply.ack",
+      instanceId,
+      noticeId: frame.noticeId,
+      replyId: frame.replyId,
+      ok: true,
+    } satisfies ReplyAckFrame)
+    logger.info("reply.accepted", {
+      instanceId,
+      sessionId,
+      noticeId: frame.noticeId,
+      replyId: frame.replyId,
+      chars: frame.text.length,
+    })
+
+    // A reply is a user message, exactly as if it had been typed. Prompt
+    // templates are off, so nothing in Slack text can run as a command.
+    pi.sendUserMessage(frame.text, { expandPromptTemplates: false })
   }
 
   const connect = (facts: SessionFacts): void => {
@@ -243,6 +310,10 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
       if (frame.type === "ping") {
         const pong: PongFrame = { v: FRAME_VERSION, type: "pong", at: now() }
         send(pong)
+        return
+      }
+      if (frame.type === "reply") {
+        handleReply(frame)
         return
       }
       if (frame.type === "ask.answer") {
@@ -301,11 +372,17 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
     connect(current)
   })
 
+  // A run is in progress, so no notice is a continuation trigger until it settles.
+  pi.on("agent_start", () => {
+    running = true
+  })
+
   pi.on("session_shutdown", () => {
     controller.stop()
   })
 
   pi.on("agent_settled", async (event, ctx) => {
+    running = false
     if (ctx.mode !== "tui" || !connected || !current) return
     const notice = settledNotice(ctx, event.aborted)
     const frame: SettledFrame = {
@@ -323,6 +400,7 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
       settledAt: now(),
     }
     send(frame)
+    notices.add(frame.noticeId)
     logger.info("settled", { instanceId, sessionId, status: notice.status, noticeId: frame.noticeId })
   })
 

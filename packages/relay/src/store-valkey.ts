@@ -1,5 +1,5 @@
 import { Redis } from "ioredis"
-import type { Presence, QuestionRecord, Store } from "./store.ts"
+import type { NoticeRecord, Presence, QuestionRecord, Store, ThreadOwner } from "./store.ts"
 
 /** The spec's key prefix, in db 4: 1–3 belong to other apps in this cluster. */
 export const KEY_PREFIX = "pisig:"
@@ -8,6 +8,8 @@ export const PRESENCE_TTL_SECONDS = 90
 export const DM_TTL_SECONDS = 7 * 24 * 60 * 60
 /** Questions live for seven days sliding so a restart never loses an open card. */
 export const QUESTION_TTL_SECONDS = 7 * 24 * 60 * 60
+/** A notice outlives its run by a week, so a reply the next day still finds its thread. */
+export const NOTICE_TTL_SECONDS = 7 * 24 * 60 * 60
 
 /**
  * The store the relay process actually uses: the shared Valkey, so a restart
@@ -21,6 +23,8 @@ export function valkeyStore(options: { url: string; db?: number; keyPrefix?: str
   const presenceKey = (instanceId: string): string => `${prefix}presence:${instanceId}`
   const dmKey = (userId: string): string => `${prefix}dm:${userId}`
   const questionKey = (toolCallId: string): string => `${prefix}question:${toolCallId}`
+  const noticeKey = (noticeId: string): string => `${prefix}notice:${noticeId}`
+  const threadKey = (channel: string, ts: string): string => `${prefix}thread:${channel}:${ts}`
 
   return {
     async putPresence(presence) {
@@ -74,12 +78,68 @@ export function valkeyStore(options: { url: string; db?: number; keyPrefix?: str
     },
     async putQuestion(question) {
       await redis.set(questionKey(question.toolCallId), JSON.stringify(question), "EX", QUESTION_TTL_SECONDS)
+      await redis.set(
+        threadKey(question.channel, question.ts),
+        JSON.stringify({ kind: "question", toolCallId: question.toolCallId }),
+        "EX",
+        QUESTION_TTL_SECONDS,
+      )
     },
     async getQuestion(toolCallId) {
       const raw = await redis.get(questionKey(toolCallId))
       if (!raw) return undefined
       try {
         return JSON.parse(raw) as QuestionRecord
+      } catch {
+        return undefined
+      }
+    },
+    async putNotice(notice) {
+      await redis.set(noticeKey(notice.noticeId), JSON.stringify(notice), "EX", NOTICE_TTL_SECONDS)
+      await redis.set(
+        threadKey(notice.channel, notice.ts),
+        JSON.stringify({ kind: "notice", noticeId: notice.noticeId }),
+        "EX",
+        NOTICE_TTL_SECONDS,
+      )
+    },
+    async getNotice(noticeId) {
+      const raw = await redis.get(noticeKey(noticeId))
+      if (!raw) return undefined
+      try {
+        return JSON.parse(raw) as NoticeRecord
+      } catch {
+        return undefined
+      }
+    },
+    async consumeNotice(noticeId, reply, at) {
+      // Two Slack deliveries can race; the compare-and-swap is what makes
+      // "exactly once" true even when the relay runs more than one copy.
+      const key = noticeKey(noticeId)
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const raw = await redis.get(key)
+        if (!raw) return false
+        const found = JSON.parse(raw) as NoticeRecord
+        if (found.state !== "settled") return false
+        const next: NoticeRecord = { ...found, state: "continued", reply, updatedAt: at }
+        const swapped = await redis.eval(
+          "if redis.call('GET', KEYS[1]) == ARGV[1] then " +
+            "redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3]) return 1 else return 0 end",
+          1,
+          key,
+          raw,
+          JSON.stringify(next),
+          String(NOTICE_TTL_SECONDS),
+        )
+        if (swapped === 1) return true
+      }
+      return false
+    },
+    async getThreadOwner(channel, ts) {
+      const raw = await redis.get(threadKey(channel, ts))
+      if (!raw) return undefined
+      try {
+        return JSON.parse(raw) as ThreadOwner
       } catch {
         return undefined
       }

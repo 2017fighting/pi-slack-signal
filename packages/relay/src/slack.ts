@@ -80,6 +80,18 @@ export interface SlackViewClosedEvent {
 
 export type SlackInteraction = SlackBlockActionEvent | SlackViewSubmissionEvent | SlackViewClosedEvent
 
+/**
+ * A DM message the allowlisted user sent. `threadTs` is set only when the
+ * message is a thread reply, and the relay treats a loose DM as nothing at all.
+ */
+export interface SlackMessageEvent {
+  channel: string
+  ts: string
+  threadTs?: string
+  userId: string
+  text: string
+}
+
 export interface SlackSurface {
   /** The DM's channel id. A DM has no channel id in configuration: it is opened. */
   openConversation(input: { userId: string }): Promise<{ channelId: string }>
@@ -157,6 +169,19 @@ export function questionTextBlockId(questionIndex: number): string {
 /** Where the plugin cut the assistant text, so the reader knows nothing was lost silently. */
 export const TRUNCATED = "_… truncated at PISIG_NOTICE_CHARS_"
 
+/** The ephemeral answer to a reply the one-shot notice will not accept. */
+export const REPLY_EXPIRED_TEXT = "pi is running — this notice has expired"
+/** The same refusal for a notice whose session is over, which reads differently. */
+export const REPLY_GONE_TEXT = "this pi session has ended — this notice has expired"
+
+/** The ephemeral answer to a reply under a question message. */
+export const REPLY_UNDER_QUESTION_TEXT =
+  "This is a question, not a notice. Use the Answer button — answers only travel through the modal."
+
+/** The ephemeral answer to a reply to a notice that already took one. */
+export const REPLY_ALREADY_CONTINUED_TEXT =
+  "This notice was already continued. Each notice accepts exactly one reply."
+
 /**
  * The notice's blocks. The status, the machine, the cwd and the short session
  * id are always present; the final text follows, cut at `noticeChars`.
@@ -189,6 +214,54 @@ export function noticeBlocks(input: {
   }
   return blocks
 }
+
+/** The first line of a reply, where the DM edit and the log both take their summary. */
+export function firstLine(text: string): string {
+  const line = text.split("\n").find((candidate) => candidate.trim().length > 0) ?? ""
+  return truncatePlain(line.trim(), SLACK_SECTION_LIMIT)
+}
+
+/**
+ * The notice after its one reply was accepted: `Continued`, the reply's first
+ * line, and the run's own text kept below so the thread still reads as history.
+ */
+export function continuedNoticeBlocks(input: {
+  status: "completed" | "aborted"
+  machine: string
+  cwd: string
+  shortSessionId: string
+  reply: string
+  text: string
+  truncated: boolean
+}): unknown[] {
+  const blocks: unknown[] = [
+    {
+      type: "section",
+      text: {
+        type: "mrkdwn",
+        text:
+          `*Continued* · \`${input.machine}\` · \`${input.cwd}\` · \`${input.shortSessionId}\`` +
+          ` — replied to a *pi run ${input.status}*`,
+      },
+    },
+    { type: "section", text: { type: "mrkdwn", text: clamp(`> ${firstLine(input.reply)}`) } },
+  ]
+
+  const body = clamp(input.text)
+  if (body.length > 0) blocks.push({ type: "section", text: { type: "mrkdwn", text: body } })
+  if (input.truncated) blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: TRUNCATED }] })
+  return blocks
+}
+
+export function continuedNoticeText(input: {
+  status: "completed" | "aborted"
+  machine: string
+  shortSessionId: string
+  reply: string
+}): string {
+  return `Continued · ${input.machine} · ${input.shortSessionId} (pi run ${input.status})\n> ${firstLine(input.reply)}`
+}
+
 
 /** The message's fallback text, for a client that renders blocks poorly. */
 export function noticeText(input: {
