@@ -416,7 +416,9 @@ export function decodeRelayFrame(raw: string): RelayFrame | undefined {
 
   switch (parsed.type) {
     case "hello.ok":
-      if (!isString(parsed.instanceId) || typeof parsed.heartbeatMs !== "number") return undefined
+      if (!isString(parsed.instanceId) || typeof parsed.heartbeatMs !== "number" || !isString(parsed.serverVersion)) {
+        return undefined
+      }
       return parsed as unknown as HelloOkFrame
     case "ask.answer":
       if (!isString(parsed.instanceId) || !isString(parsed.toolCallId) || !isString(parsed.requestId)) return undefined
