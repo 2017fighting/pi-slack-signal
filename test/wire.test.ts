@@ -1,0 +1,134 @@
+import { afterEach, describe, expect, test } from "bun:test"
+import { startHarness, TEST_TOKEN, type Harness } from "./harness.ts"
+
+let harness: Harness | undefined
+
+afterEach(async () => {
+  await harness?.close()
+  harness = undefined
+})
+
+/** The spec's contract table, and nothing else. */
+const PLUGIN_FRAMES = ["hello", "session", "settled", "pong"]
+const RELAY_FRAMES = ["hello.ok", "ping"]
+
+describe("the wire", () => {
+  test("carries only the frames the contract table names", async () => {
+    harness = await startHarness({ relayHeartbeatMs: 60 })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+    await harness.settle({ text: "done" })
+    await harness.waitForPosts(1)
+    await Bun.sleep(120)
+
+    const seen = new Set(harness.frames.map((f) => f.frame.type))
+    for (const type of seen) {
+      expect([...PLUGIN_FRAMES, ...RELAY_FRAMES]).toContain(type)
+    }
+    expect(seen.has("hello")).toBe(true)
+    expect(seen.has("hello.ok")).toBe(true)
+    expect(seen.has("session")).toBe(true)
+    expect(seen.has("settled")).toBe(true)
+  })
+
+  test("versions every frame and sends no unversioned frame", async () => {
+    harness = await startHarness()
+    harness.startSession("tui")
+    await harness.waitForConnect()
+    await harness.settle({ text: "done" })
+    await harness.waitForPosts(1)
+
+    for (const { frame } of harness.frames) expect(frame.v).toBe(1)
+  })
+
+  test("the settle frame carries the status and the run's final text", async () => {
+    harness = await startHarness()
+    harness.startSession("tui")
+    await harness.waitForConnect()
+    await harness.settle({ text: "the final words" })
+    await harness.waitForPosts(1)
+
+    const settled = harness.frames
+      .map((f) => f.frame)
+      .filter((f) => f.type === "settled")
+      .at(-1) as unknown as Record<string, unknown>
+    expect(settled).toMatchObject({
+      status: "completed",
+      text: "the final words",
+      sessionId: harness.sessionId,
+      machine: "dev-box",
+      cwd: harness.cwd,
+    })
+  })
+})
+
+describe("the token", () => {
+  test("reaches the relay in the hello frame and nowhere else on the wire", async () => {
+    harness = await startHarness()
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    const carriesToken = harness.frames.filter((f) => JSON.stringify(f.frame).includes(TEST_TOKEN))
+    expect(carriesToken.map((f) => f.frame.type)).toEqual(["hello"])
+  })
+
+  test("never reaches a log line, on either side", async () => {
+    harness = await startHarness()
+    harness.startSession("tui")
+    await harness.waitForConnect()
+    await harness.settle({ text: "done" })
+    await harness.waitForPosts(1)
+
+    const extensionLines = JSON.stringify(harness.extensionLog())
+    const relayLines = JSON.stringify(harness.logLines)
+    expect(extensionLines).not.toContain(TEST_TOKEN)
+    expect(relayLines).not.toContain(TEST_TOKEN)
+    // The transition is still traceable, which is the point of logging it.
+    expect(extensionLines).toContain("connect.ok")
+    expect(relayLines).toContain("connect")
+  })
+
+  test("is refused when it does not match, and the refusal is logged without it", async () => {
+    harness = await startHarness({ env: { PISIG_TOKEN: "wrong-token-value" } })
+    harness.startSession("tui")
+    await Bun.sleep(200)
+
+    expect(harness.slack.posts).toHaveLength(0)
+    expect(harness.store.getPresence(harness.signal().instanceId)).resolves.toBeUndefined()
+    expect(JSON.stringify(harness.logLines)).toContain("auth.rejected")
+    expect(JSON.stringify(harness.logLines)).not.toContain("wrong-token-value")
+  })
+})
+
+describe("logging the transitions", () => {
+  test("connect, session and post each write a structured line", async () => {
+    harness = await startHarness()
+    harness.startSession("tui")
+    await harness.waitForConnect()
+    await harness.settle({ text: "done" })
+    await harness.waitForPosts(1)
+
+    const extensionEvents = harness.extensionLog().map((line) => line.event)
+    const relayEvents = harness.logLines.map((line) => line.event)
+
+    expect(extensionEvents).toContain("connect.start")
+    expect(extensionEvents).toContain("connect.ok")
+    expect(extensionEvents).toContain("settled")
+    expect(relayEvents).toContain("connect")
+    expect(relayEvents).toContain("session")
+    expect(relayEvents).toContain("post")
+  })
+
+  test("every line is one JSON object with a time and a level", async () => {
+    harness = await startHarness()
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    for (const line of [...harness.extensionLog(), ...harness.logLines]) {
+      expect(typeof line.ts).toBe("string")
+      expect(Number.isNaN(Date.parse(line.ts))).toBe(false)
+      expect(["debug", "info", "warn", "error"]).toContain(line.level)
+      expect(typeof line.event).toBe("string")
+    }
+  })
+})
