@@ -153,3 +153,91 @@ describe("a pending question after the configured delay", () => {
     expect(harness.frames.some((f) => f.frame.type === "ask.open")).toBe(false)
   })
 })
+
+describe("the Answer button and modal", () => {
+  test("opens a modal with a radio group, one optional text field, and no decline action", async () => {
+    harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    harness.openQuestion({ toolCallId: "call-modal-1", questions: singleSelectQuestion })
+    await harness.waitForPosts(1)
+
+    const ack = await harness.clickAnswer(0, { triggerId: "trig-open-1" })
+    expect(ack.acked).toBe(true)
+    expect(harness.slack.modals).toHaveLength(1)
+
+    const opened = harness.slack.modals[0]!
+    expect(opened.triggerId).toBe("trig-open-1")
+    const view = opened.view as {
+      type: string
+      blocks: Array<{
+        type: string
+        optional?: boolean
+        label?: { text?: string }
+        element?: {
+          type?: string
+          options?: Array<{ value: string; text: { text: string }; description?: { text: string } }>
+        }
+      }>
+    }
+    expect(view.type).toBe("modal")
+
+    const radioBlock = view.blocks.find((b) => b.element?.type === "radio_buttons")
+    expect(radioBlock).toBeDefined()
+    expect(radioBlock!.label?.text).toContain("Which database driver should we use?")
+    expect(radioBlock!.element?.options?.map((o) => ({ value: o.value, label: o.text.text }))).toEqual([
+      { value: "0", label: "Postgres.js" },
+      { value: "1", label: "node-postgres" },
+    ])
+
+    const textBlock = view.blocks.find((b) => b.element?.type === "plain_text_input")
+    expect(textBlock).toBeDefined()
+    expect(textBlock!.optional).toBe(true)
+    expect(textBlock!.label?.text?.toLowerCase()).toContain("or answer in your own words")
+
+    // No decline button or decline control exists in the modal.
+    expect(findButtons(view.blocks)).toHaveLength(0)
+    expect(JSON.stringify(view).toLowerCase()).not.toContain("decline")
+  })
+
+  test("closing the modal without submitting changes nothing and leaves the button working", async () => {
+    harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    harness.openQuestion({ toolCallId: "call-close-1", questions: singleSelectQuestion })
+    await harness.waitForPosts(1)
+
+    await harness.clickAnswer(0)
+    expect(harness.slack.modals).toHaveLength(1)
+
+    const closed = await harness.closeModal()
+    expect(closed.acked).toBe(true)
+
+    await Bun.sleep(50)
+    expect(harness.emittedAnswers).toHaveLength(0)
+    expect(harness.slack.updates).toHaveLength(0)
+    expect(harness.frames.some((f) => f.frame.type === "ask.answer")).toBe(false)
+
+    // The message is still pending in the store, so clicking Answer again opens a modal.
+    const reopened = await harness.clickAnswer(0, { triggerId: "trig-reopen-1" })
+    expect(reopened.acked).toBe(true)
+    expect(harness.slack.modals).toHaveLength(2)
+    expect(harness.slack.modals[1]!.triggerId).toBe("trig-reopen-1")
+  })
+
+  test("ignores a button click from a Slack user outside the allowlist", async () => {
+    harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    harness.openQuestion({ toolCallId: "call-auth-1", questions: singleSelectQuestion })
+    await harness.waitForPosts(1)
+
+    const ack = await harness.clickAnswer(0, { userId: "U9INTRUDER" })
+    expect(ack.acked).toBe(true)
+    expect(harness.slack.modals).toHaveLength(0)
+    expect(harness.emittedAnswers).toHaveLength(0)
+  })
+})

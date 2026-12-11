@@ -38,6 +38,30 @@ export interface OpenQuestionHandle {
   readonly externalAnswer: Record<string, unknown> | undefined
 }
 
+export interface AckResult {
+  acked: boolean
+  response: unknown
+  elapsedMs: number
+}
+
+export interface RecordedUpdate {
+  channel: string
+  ts: string
+  text: string
+  blocks: unknown[]
+}
+
+export interface RecordedModal {
+  triggerId: string
+  view: Record<string, unknown>
+}
+
+export interface RecordedEphemeral {
+  channel: string
+  user: string
+  text: string
+}
+
 /**
  * The DM-boundary harness the spec's Testing Decisions name: the real extension
  * and the real relay in one process, a fake pi host driving events in, a fake
@@ -62,6 +86,10 @@ export interface Harness {
   settle(options?: { aborted?: boolean; text?: string }): Promise<void>
   /** Open a questionnaire on the bus the way `ask_user_question` does in `pi-switch`. */
   openQuestion(input: { toolCallId: string; questions: AskPromptQuestion[] }): OpenQuestionHandle
+  /** Click the Answer button on a posted DM message (reads action_id/value from the rendered button). */
+  clickAnswer(postIndex?: number, options?: { userId?: string; triggerId?: string }): Promise<AckResult>
+  /** Close the most recently opened modal without submitting. */
+  closeModal(options?: { userId?: string }): Promise<AckResult>
   waitForConnect(): Promise<void>
   /** Cut every live plugin socket, the way a dropped connection would. */
   dropConnections(): void
@@ -75,6 +103,9 @@ export interface Slack extends SlackSurface {
   /** Every post the relay made, with the ts Slack answered with. */
   posts: Array<SlackPost & { ts: string }>
   opens: string[]
+  updates: RecordedUpdate[]
+  modals: RecordedModal[]
+  ephemerals: RecordedEphemeral[]
 }
 
 export async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
@@ -119,6 +150,20 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
     logFile,
   })
 
+  const dispatchInteraction = async (interaction: Record<string, unknown>): Promise<AckResult> => {
+    const started = Date.now()
+    let acked = false
+    let response: unknown
+    const ack = (payload?: unknown): void => {
+      acked = true
+      response = payload
+    }
+    const handler = (relay as unknown as { handleInteraction?: (i: unknown, a: (r?: unknown) => void) => Promise<void> })
+      .handleInteraction
+    if (handler) await handler(interaction, ack)
+    return { acked, response, elapsedMs: Date.now() - started }
+  }
+
   const harness: Harness = {
     slack,
     store,
@@ -137,6 +182,31 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
       await host.settled(aborted)
     },
     openQuestion: (input) => host.openQuestion(input),
+    clickAnswer: async (postIndex = 0, opts = {}) => {
+      const post = slack.posts[postIndex]
+      if (!post) throw new Error(`no Slack post at index ${postIndex}`)
+      const button = findButton(post.blocks)
+      if (!button) throw new Error(`no button found on Slack post ${postIndex}`)
+      return dispatchInteraction({
+        type: "block_actions",
+        userId: opts.userId ?? TEST_USER,
+        triggerId: opts.triggerId ?? `trig-${Date.now()}`,
+        actionId: button.action_id,
+        value: button.value,
+        channelId: post.channel,
+        messageTs: post.ts,
+      })
+    },
+    closeModal: async (opts = {}) => {
+      const modal = slack.modals.at(-1)
+      if (!modal) throw new Error("no opened modal to close")
+      return dispatchInteraction({
+        type: "view_closed",
+        userId: opts.userId ?? TEST_USER,
+        callbackId: String(modal.view.callback_id ?? ""),
+        privateMetadata: String(modal.view.private_metadata ?? ""),
+      })
+    },
     waitForConnect: () => waitUntil(() => frames.some((f) => f.frame.type === "session"), "the session frame"),
     dropConnections: () => relay.dropConnections(),
     waitForPosts: (count) => waitUntil(() => slack.posts.length >= count, `${count} Slack post(s)`),
@@ -184,10 +254,33 @@ export async function waitUntil(predicate: () => boolean, what: string, timeoutM
   throw new Error(`timed out waiting for ${what}`)
 }
 
+function findButton(blocks: unknown): { action_id: string; value: string } | undefined {
+  if (Array.isArray(blocks)) {
+    for (const item of blocks) {
+      const found = findButton(item)
+      if (found) return found
+    }
+    return undefined
+  }
+  if (!blocks || typeof blocks !== "object") return undefined
+  const record = blocks as Record<string, unknown>
+  if (record.type === "button" && typeof record.action_id === "string" && typeof record.value === "string") {
+    return { action_id: record.action_id, value: record.value }
+  }
+  for (const value of Object.values(record)) {
+    const found = findButton(value)
+    if (found) return found
+  }
+  return undefined
+}
+
 export function fakeSlack(): Slack {
   const slack: Slack = {
     posts: [],
     opens: [],
+    updates: [],
+    modals: [],
+    ephemerals: [],
     async openConversation({ userId }) {
       slack.opens.push(userId)
       return { channelId: `D${slack.opens.length}` }
@@ -197,7 +290,17 @@ export function fakeSlack(): Slack {
       slack.posts.push(post)
       return { channel: input.channel, ts: post.ts }
     },
-  }
+    async updateMessage(input: RecordedUpdate) {
+      slack.updates.push(input)
+      return { channel: input.channel, ts: input.ts }
+    },
+    async openModal(input: RecordedModal) {
+      slack.modals.push(input)
+    },
+    async postEphemeral(input: RecordedEphemeral) {
+      slack.ephemerals.push(input)
+    },
+  } as Slack
   return slack
 }
 
