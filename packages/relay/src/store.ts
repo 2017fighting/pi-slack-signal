@@ -1,4 +1,4 @@
-import type { AskQuestion } from "@pi-slack-signal/protocol"
+import type { AskAnswerEntry, AskQuestion } from "@pi-slack-signal/protocol"
 
 /**
  * Relay state, behind an injected interface: the tests put a memory store here,
@@ -61,6 +61,28 @@ export interface Store {
    * messages can be found without knowing their tool call ids.
    */
   listQuestions(): Promise<QuestionRecord[]>
+  /**
+   * The answers a modal submission carries, from the moment Slack accepts them
+   * until the plugin's verdict says which ones won. A restart in that window is
+   * what makes this a stored record rather than a field on the relay.
+   */
+  putSubmission(submission: SubmissionRecord): Promise<void>
+  /**
+   * Take a submission's answers, so exactly one verdict acts on them: a verdict
+   * redelivered after a restart edits the DM once and never answers twice.
+   */
+  takeSubmission(requestId: string): Promise<SubmissionRecord | undefined>
+  /**
+   * A thread reply, from the moment the relay forwards it until the plugin's ack
+   * settles it. Without this record a restart loses both the reply and the
+   * context the DM edit needs.
+   */
+  putPendingReply(reply: PendingReplyRecord): Promise<void>
+  getPendingReply(replyId: string): Promise<PendingReplyRecord | undefined>
+  /** Take a pending reply, so one ack consumes it and a replay finds it gone. */
+  takePendingReply(replyId: string): Promise<PendingReplyRecord | undefined>
+  /** The replies an instance is still owed an ack for, by its id. */
+  listPendingReplies(instanceId: string): Promise<PendingReplyRecord[]>
   /** Notice-to-message mapping, keyed by `noticeId`, so a reply can find its thread. */
   putNotice(notice: NoticeRecord): Promise<void>
   getNotice(noticeId: string): Promise<NoticeRecord | undefined>
@@ -105,6 +127,29 @@ export interface NoticeRecord {
 /** What a DM thread belongs to, so a thread reply knows what it replied to. */
 export type ThreadOwner = { kind: "question"; toolCallId: string } | { kind: "notice"; noticeId: string }
 
+/** The answers Slack submitted for one question, waiting for the plugin's verdict. */
+export interface SubmissionRecord {
+  requestId: string
+  toolCallId: string
+  instanceId: string
+  /** Who submitted, so a refusal is told to the person who clicked. */
+  userId: string
+  answers: AskAnswerEntry[]
+  createdAt: number
+}
+
+/** One thread reply, waiting for the plugin's ack. */
+export interface PendingReplyRecord {
+  replyId: string
+  instanceId: string
+  noticeId: string
+  /** The reply's own Slack `ts` in the notice's thread. */
+  replyTs: string
+  userId: string
+  text: string
+  createdAt: number
+}
+
 export function memoryStore(): Store {
   const presence = new Map<string, Presence>()
   const dms = new Map<string, string>()
@@ -112,6 +157,8 @@ export function memoryStore(): Store {
   const notices = new Map<string, NoticeRecord>()
   const threads = new Map<string, ThreadOwner>()
   const events = new Map<string, number>()
+  const submissions = new Map<string, SubmissionRecord>()
+  const pendingReplies = new Map<string, PendingReplyRecord>()
   return {
     async ping() {
       // The memory store is in-process: reaching it is the whole check.
@@ -149,6 +196,31 @@ export function memoryStore(): Store {
     },
     async listQuestions() {
       return [...questions.values()].map((found) => structuredClone(found))
+    },
+    async putSubmission(next) {
+      submissions.set(next.requestId, structuredClone(next))
+    },
+    async takeSubmission(requestId) {
+      const found = submissions.get(requestId)
+      submissions.delete(requestId)
+      return found ? structuredClone(found) : undefined
+    },
+    async putPendingReply(next) {
+      pendingReplies.set(next.replyId, structuredClone(next))
+    },
+    async getPendingReply(replyId) {
+      const found = pendingReplies.get(replyId)
+      return found ? structuredClone(found) : undefined
+    },
+    async takePendingReply(replyId) {
+      const found = pendingReplies.get(replyId)
+      pendingReplies.delete(replyId)
+      return found ? structuredClone(found) : undefined
+    },
+    async listPendingReplies(instanceId) {
+      return [...pendingReplies.values()]
+        .filter((found) => found.instanceId === instanceId)
+        .map((found) => structuredClone(found))
     },
     async putNotice(next) {
       notices.set(next.noticeId, structuredClone(next))

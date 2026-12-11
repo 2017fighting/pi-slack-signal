@@ -5,7 +5,6 @@ import {
   CLOSE_PROTOCOL,
   CLOSE_UNAUTHORIZED,
   FRAME_VERSION,
-  type AskAnswerEntry,
   type AskAnswerFrame,
   type AskClosedFrame,
   type AskOpenFrame,
@@ -65,7 +64,13 @@ import {
   terminalClosedText,
 } from "./slack.ts"
 import { withSlackRetry, type RetryPolicy } from "./retry.ts"
-import type { NoticeRecord, Presence, Store } from "./store.ts"
+import type {
+  NoticeRecord,
+  PendingReplyRecord,
+  Presence,
+  Store,
+  SubmissionRecord,
+} from "./store.ts"
 
 export const SERVER_VERSION = "0.1.0"
 
@@ -132,12 +137,7 @@ interface SocketData {
 export function createRelay(options: RelayOptions): Relay {
   const now = options.now ?? Date.now
   const sockets = new Map<string, ServerWebSocket<SocketData>>()
-  const pendingSubmissions = new Map<string, { toolCallId: string; userId: string; answers: AskAnswerEntry[] }>()
   const questionLocks = new Map<string, Promise<unknown>>()
-  const pendingReplies = new Map<
-    string,
-    { notice: NoticeRecord; replyTs: string; userId: string; text: string }
-  >()
   const store = options.store
   const slackSurface = options.slack
 
@@ -248,6 +248,31 @@ export function createRelay(options: RelayOptions): Relay {
       machine: frame.machine,
       cwd: frame.cwd,
     })
+    await replayPendingReplies(socket, frame.instanceId)
+  }
+
+  /**
+   * What a restarted relay still owes this instance: a reply whose ack never
+   * made it back. The plugin stays the gate — it either takes the reply, so the
+   * DM moves to Continued, or refuses a notice it already consumed, so the
+   * sender is told and the record is consumed rather than left owed.
+   */
+  async function replayPendingReplies(socket: ServerWebSocket<SocketData>, instanceId: string): Promise<void> {
+    for (const pending of await store.listPendingReplies(instanceId)) {
+      const notice = await store.getNotice(pending.noticeId)
+      if (!notice || notice.state !== "settled") {
+        await store.takePendingReply(pending.replyId)
+        log("reply.replay.skipped", {
+          instanceId,
+          noticeId: pending.noticeId,
+          replyId: pending.replyId,
+          reason: notice ? "already_continued" : "notice_missing",
+        })
+        continue
+      }
+      send(socket, replyFrame(pending, notice.sessionId))
+      log("reply.replay", { instanceId, noticeId: pending.noticeId, replyId: pending.replyId })
+    }
   }
 
   /**
@@ -497,27 +522,41 @@ export function createRelay(options: RelayOptions): Relay {
     }
 
     // The plugin is the gate: it holds the run's own state, so it decides
-    // whether the notice is still the one-shot it looks like.
+    // whether the notice is still the one-shot it looks like. The reply is
+    // stored before it leaves, so a restart can still ask for its ack.
     const replyId = randomUUID()
-    pendingReplies.set(replyId, { notice, replyTs: event.ts, userId: event.userId, text })
-    const frame: ReplyFrame = {
-      v: FRAME_VERSION,
-      type: "reply",
+    const pending: PendingReplyRecord = {
+      replyId,
       instanceId: notice.instanceId,
       noticeId: notice.noticeId,
-      sessionId: notice.sessionId,
-      replyId,
       replyTs: event.ts,
+      userId: event.userId,
       text,
+      createdAt: now(),
     }
-    send(socket, frame)
+    await store.putPendingReply(pending)
+    send(socket, replyFrame(pending, notice.sessionId))
     log("reply.forwarded", { instanceId: notice.instanceId, noticeId: notice.noticeId, replyId, replyTs: event.ts })
   }
 
+  /** The one frame a reply travels in, whether first sent or replayed after a restart. */
+  function replyFrame(pending: PendingReplyRecord, sessionId: string): ReplyFrame {
+    return {
+      v: FRAME_VERSION,
+      type: "reply",
+      instanceId: pending.instanceId,
+      noticeId: pending.noticeId,
+      sessionId,
+      replyId: pending.replyId,
+      replyTs: pending.replyTs,
+      text: pending.text,
+    }
+  }
+
   async function handleReplyAck(frame: ReplyAckFrame): Promise<void> {
-    const pending = pendingReplies.get(frame.replyId)
-    pendingReplies.delete(frame.replyId)
-    const notice = pending?.notice ?? (await store.getNotice(frame.noticeId))
+    // Take-and-delete: a replayed reply whose ack arrives twice moves the DM once.
+    const pending = await store.takePendingReply(frame.replyId)
+    const notice = await store.getNotice(pending?.noticeId ?? frame.noticeId)
 
     if (!frame.ok) {
       const channel = notice?.channel ?? (await ensureDmChannel())
@@ -681,11 +720,17 @@ export function createRelay(options: RelayOptions): Relay {
       }
 
       const requestId = randomUUID()
-      pendingSubmissions.set(requestId, {
+      // Stored before it leaves: a restart between the submission and the
+      // verdict must not turn the answers into `(unanswered)`.
+      const submission: SubmissionRecord = {
+        requestId,
         toolCallId,
+        instanceId: record.instanceId,
         userId: interaction.userId,
         answers: extracted.answers,
-      })
+        createdAt: now(),
+      }
+      await store.putSubmission(submission)
 
       const frame: AskAnswerFrame = {
         v: FRAME_VERSION,
@@ -712,8 +757,7 @@ export function createRelay(options: RelayOptions): Relay {
       ...(frame.code ? { code: frame.code } : {}),
     })
 
-    const pending = pendingSubmissions.get(frame.requestId)
-    pendingSubmissions.delete(frame.requestId)
+    const pending = await store.takeSubmission(frame.requestId)
 
     const record = await store.getQuestion(frame.toolCallId)
     if (!record) return
