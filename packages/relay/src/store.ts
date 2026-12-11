@@ -14,6 +14,8 @@ export interface Presence {
 
 export interface Store {
   putPresence(presence: Presence): Promise<void>
+  /** Every presence record the store holds, so a silent one can be found. */
+  listPresence(): Promise<Presence[]>
   getPresence(instanceId: string): Promise<Presence | undefined>
   touchPresence(instanceId: string, at: number): Promise<void>
   removePresence(instanceId: string): Promise<void>
@@ -28,6 +30,9 @@ export function memoryStore(): Store {
   return {
     async putPresence(next) {
       presence.set(next.instanceId, { ...next })
+    },
+    async listPresence() {
+      return [...presence.values()].map((found) => ({ ...found }))
     },
     async getPresence(instanceId) {
       const found = presence.get(instanceId)

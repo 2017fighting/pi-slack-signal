@@ -34,6 +34,8 @@ export interface RelayOptions {
   slack: SlackSurface
   /** How often the relay pings a live instance; a pong is the freshness it records. */
   heartbeatMs?: number
+  /** How long an instance may stay silent before its presence record is removed. */
+  staleAfterMs?: number
   logger?: Logger
   onFrame?: (direction: "in" | "out", frame: PluginFrame | RelayFrame) => void
   now?: () => number
@@ -233,20 +235,26 @@ export function createRelay(options: RelayOptions): Relay {
 
   // A socket that is open but silent is gone: bounding the presence record here
   // means a half-open connection cannot keep an instance looking live.
+  const period = options.heartbeatMs ?? HEARTBEAT_MS
+  const staleAfter = options.staleAfterMs ?? Math.max(HEARTBEAT_GRACE_MS, period * 3)
   const sweep = setInterval(() => {
-    const stale = now() - (options.heartbeatMs ?? HEARTBEAT_MS) * 3
-    void sweepStale(stale).catch(() => undefined)
-  }, options.heartbeatMs ?? HEARTBEAT_MS)
+    void sweepStale(now() - staleAfter).catch(() => undefined)
+  }, period)
   sweep.unref?.()
 
+  /**
+   * Iterates the store, not the sockets: a plugin that closed its socket leaves
+   * a presence record behind, and a record nobody refreshed is the definition
+   * of gone.
+   */
   async function sweepStale(staleBefore: number): Promise<void> {
-    for (const instanceId of sockets.keys()) {
-      const presence = await store.getPresence(instanceId)
-      if (!presence || presence.heartbeatAt >= staleBefore) continue
-      log("presence.stale", { instanceId, heartbeatAt: presence.heartbeatAt }, "warn")
-      sockets.get(instanceId)?.close(4408, "stale")
-      sockets.delete(instanceId)
-      await store.removePresence(instanceId)
+    for (const presence of await store.listPresence()) {
+      if (presence.heartbeatAt >= staleBefore) continue
+      log("presence.stale", { instanceId: presence.instanceId, heartbeatAt: presence.heartbeatAt }, "warn")
+      const socket = sockets.get(presence.instanceId)
+      socket?.close(4408, "stale")
+      sockets.delete(presence.instanceId)
+      await store.removePresence(presence.instanceId)
     }
   }
 

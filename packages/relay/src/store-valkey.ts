@@ -23,6 +23,24 @@ export function valkeyStore(options: { url: string; db?: number; keyPrefix?: str
     async putPresence(presence) {
       await redis.set(presenceKey(presence.instanceId), JSON.stringify(presence), "EX", PRESENCE_TTL_SECONDS)
     },
+    async listPresence() {
+      const found: Presence[] = []
+      let cursor = "0"
+      do {
+        const [next, keys] = await redis.scan(cursor, "MATCH", `${prefix}presence:*`, "COUNT", 100)
+        cursor = next
+        for (const key of keys) {
+          const raw = await redis.get(key)
+          if (!raw) continue
+          try {
+            found.push(JSON.parse(raw) as Presence)
+          } catch {
+            // A record this build cannot read cannot keep an instance live.
+          }
+        }
+      } while (cursor !== "0")
+      return found
+    },
     async getPresence(instanceId) {
       const raw = await redis.get(presenceKey(instanceId))
       if (!raw) return undefined
