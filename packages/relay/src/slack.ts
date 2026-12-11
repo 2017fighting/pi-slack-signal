@@ -90,6 +90,12 @@ export interface SlackMessageEvent {
   threadTs?: string
   userId: string
   text: string
+  /**
+   * Slack's own id for the event, so the same envelope delivered twice is
+   * handled once. Optional because a caller that has no envelope id (a test, or
+   * a future transport) still gets the rest of the handling.
+   */
+  eventId?: string
 }
 
 export interface SlackSurface {
@@ -181,6 +187,18 @@ export const REPLY_UNDER_QUESTION_TEXT =
 /** The ephemeral answer to a reply to a notice that already took one. */
 export const REPLY_ALREADY_CONTINUED_TEXT =
   "This notice was already continued. Each notice accepts exactly one reply."
+
+/** The ephemeral answer to a click or submit on a message whose session is over. */
+export const SESSION_ENDED_TEXT = "This pi session has ended — this question can no longer be answered."
+
+/** The ephemeral answer to an action on a message no longer in the store. */
+export const QUESTION_GONE_TEXT = "This question is no longer available."
+
+/** The ephemeral answer to a message that settled in an earlier state. */
+export const ALREADY_SETTLED_TEXT = "This question was already answered."
+
+/** The ephemeral answer to an action on a message whose instance is not live. */
+export const INSTANCE_OFFLINE_TEXT = "This pi session is not currently connected."
 
 /**
  * The notice's blocks. The status, the machine, the cwd and the short session
@@ -733,6 +751,42 @@ export function terminalClosedText(input: {
 }): string {
   const summary = input.questions.map((q) => q.question).join(" / ")
   return `Closed in the terminal · ${input.machine} · ${input.shortSessionId}: ${summary}`
+}
+
+/** Question DM blocks for a message whose session ended (no button). */
+export function sessionEndedBlocks(input: {
+  machine: string
+  cwd: string
+  shortSessionId: string
+  questions: AskQuestion[]
+}): unknown[] {
+  const blocks: unknown[] = [
+    {
+      type: "section",
+      text: {
+        type: "mrkdwn",
+        text: `*Session ended* · \`${input.machine}\` · \`${input.cwd}\` · \`${input.shortSessionId}\``,
+      },
+    },
+  ]
+
+  for (const q of input.questions) {
+    blocks.push({
+      type: "section",
+      text: { type: "mrkdwn", text: clamp(`*${q.question}*`) },
+    })
+  }
+
+  return blocks
+}
+
+export function sessionEndedText(input: {
+  machine: string
+  shortSessionId: string
+  questions: AskQuestion[]
+}): string {
+  const summary = input.questions.map((q) => q.question).join(" / ")
+  return `Session ended · ${input.machine} · ${input.shortSessionId}: ${summary}`
 }
 
 /** Settled question DM blocks after a `not_found` refusal (no button). */

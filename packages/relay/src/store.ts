@@ -48,6 +48,11 @@ export interface Store {
   /** Question-to-message mapping, keyed by `toolCallId`, surviving relay restarts. */
   putQuestion(question: QuestionRecord): Promise<void>
   getQuestion(toolCallId: string): Promise<QuestionRecord | undefined>
+  /**
+   * Every question record the store holds, so an ended instance's pending
+   * messages can be found without knowing their tool call ids.
+   */
+  listQuestions(): Promise<QuestionRecord[]>
   /** Notice-to-message mapping, keyed by `noticeId`, so a reply can find its thread. */
   putNotice(notice: NoticeRecord): Promise<void>
   getNotice(noticeId: string): Promise<NoticeRecord | undefined>
@@ -58,6 +63,12 @@ export interface Store {
   consumeNotice(noticeId: string, reply: string, at: number): Promise<boolean>
   /** What a DM thread belongs to, so a thread reply knows what it replied to. */
   getThreadOwner(channel: string, ts: string): Promise<ThreadOwner | undefined>
+  /**
+   * Claim one Slack event id. True for the delivery that wins, false for a
+   * redelivery of the same event, so a socket-level retry cannot be handled
+   * twice. The claim expires after `DEDUPE_TTL_SECONDS`.
+   */
+  claimEvent(eventId: string, at: number): Promise<boolean>
 }
 
 /**
@@ -92,6 +103,7 @@ export function memoryStore(): Store {
   const questions = new Map<string, QuestionRecord>()
   const notices = new Map<string, NoticeRecord>()
   const threads = new Map<string, ThreadOwner>()
+  const events = new Map<string, number>()
   return {
     async putPresence(next) {
       presence.set(next.instanceId, { ...next })
@@ -124,6 +136,9 @@ export function memoryStore(): Store {
       const found = questions.get(toolCallId)
       return found ? structuredClone(found) : undefined
     },
+    async listQuestions() {
+      return [...questions.values()].map((found) => structuredClone(found))
+    },
     async putNotice(next) {
       notices.set(next.noticeId, structuredClone(next))
       threads.set(`${next.channel}:${next.ts}`, { kind: "notice", noticeId: next.noticeId })
@@ -141,6 +156,11 @@ export function memoryStore(): Store {
     async getThreadOwner(channel, ts) {
       const found = threads.get(`${channel}:${ts}`)
       return found ? { ...found } : undefined
+    },
+    async claimEvent(eventId, at) {
+      if (events.has(eventId)) return false
+      events.set(eventId, at)
+      return true
     },
   }
 }

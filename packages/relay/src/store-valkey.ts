@@ -10,6 +10,24 @@ export const DM_TTL_SECONDS = 7 * 24 * 60 * 60
 export const QUESTION_TTL_SECONDS = 7 * 24 * 60 * 60
 /** A notice outlives its run by a week, so a reply the next day still finds its thread. */
 export const NOTICE_TTL_SECONDS = 7 * 24 * 60 * 60
+/**
+ * How long a Slack event id is remembered. Slack retries within minutes, so an
+ * hour is ample and keeps the key space small.
+ */
+export const DEDUPE_TTL_SECONDS = 60 * 60
+
+/**
+ * A client on the same server as the store, for the one test that reads keys
+ * back. Nothing in the relay itself uses it: the store is the only door.
+ */
+export function valkeyClient(options: { url: string; db?: number; lazyConnect?: boolean }): Redis {
+  return new Redis(options.url, {
+    db: options.db ?? 4,
+    lazyConnect: options.lazyConnect ?? false,
+    maxRetriesPerRequest: 1,
+    connectTimeout: 500,
+  })
+}
 
 /**
  * The store the relay process actually uses: the shared Valkey, so a restart
@@ -25,6 +43,7 @@ export function valkeyStore(options: { url: string; db?: number; keyPrefix?: str
   const questionKey = (toolCallId: string): string => `${prefix}question:${toolCallId}`
   const noticeKey = (noticeId: string): string => `${prefix}notice:${noticeId}`
   const threadKey = (channel: string, ts: string): string => `${prefix}thread:${channel}:${ts}`
+  const eventKey = (eventId: string): string => `${prefix}dedupe:${eventId}`
 
   return {
     async putPresence(presence) {
@@ -94,6 +113,24 @@ export function valkeyStore(options: { url: string; db?: number; keyPrefix?: str
         return undefined
       }
     },
+    async listQuestions() {
+      const found: QuestionRecord[] = []
+      let cursor = "0"
+      do {
+        const [next, keys] = await redis.scan(cursor, "MATCH", `${prefix}question:*`, "COUNT", 100)
+        cursor = next
+        for (const key of keys) {
+          const raw = await redis.get(key)
+          if (!raw) continue
+          try {
+            found.push(JSON.parse(raw) as QuestionRecord)
+          } catch {
+            // A record this build cannot read cannot be answered either.
+          }
+        }
+      } while (cursor !== "0")
+      return found
+    },
     async putNotice(notice) {
       await redis.set(noticeKey(notice.noticeId), JSON.stringify(notice), "EX", NOTICE_TTL_SECONDS)
       await redis.set(
@@ -143,6 +180,11 @@ export function valkeyStore(options: { url: string; db?: number; keyPrefix?: str
       } catch {
         return undefined
       }
+    },
+    async claimEvent(eventId) {
+      // SET NX is the claim: the first delivery wins it, every redelivery loses.
+      const claimed = await redis.set(eventKey(eventId), "1", "EX", DEDUPE_TTL_SECONDS, "NX")
+      return claimed === "OK"
     },
   }
 }

@@ -17,7 +17,7 @@ import {
  * A DM `message` event, or `undefined` for the many events that are not one:
  * edits, bot messages, and anything that is not a user's own words.
  */
-function readMessageEvent(event: Record<string, unknown>): SlackMessageEvent | undefined {
+function readMessageEvent(event: Record<string, unknown>, eventId: string | undefined): SlackMessageEvent | undefined {
   if (event.type !== "message") return undefined
   if (event.subtype !== undefined || event.bot_id !== undefined) return undefined
   if (typeof event.user !== "string" || typeof event.channel !== "string") return undefined
@@ -28,6 +28,7 @@ function readMessageEvent(event: Record<string, unknown>): SlackMessageEvent | u
     ...(typeof event.thread_ts === "string" ? { threadTs: event.thread_ts } : {}),
     userId: event.user,
     text: event.text,
+    ...(eventId ? { eventId } : {}),
   }
 }
 
@@ -44,7 +45,7 @@ export interface LiveSlackOptions {
   logger: Logger
   /** The one Slack user allowed to act. Every other sender is ignored. */
   allowedUserId: string
-  /** An inbound DM message, already deduped by `event_id` and allowlist-checked. */
+  /** An inbound DM message for the allowlisted user, with its `eventId` for dedupe. */
   onMessage?: (event: SlackMessageEvent) => Promise<void> | void
   /** An inbound Socket Mode interactive payload (`block_actions`, `view_submission`, `view_closed`). */
   onInteraction?: (interaction: SlackInteraction, ack: SlackAck) => Promise<void> | void
@@ -59,7 +60,6 @@ export interface LiveSlack extends SlackSurface {
 export function createLiveSlack(options: LiveSlackOptions): LiveSlack {
   const web = new WebClient(options.botToken)
   const socket = new SocketModeClient({ appToken: options.appToken })
-  const seen = new Set<string>()
 
   return {
     async openConversation({ userId }) {
@@ -132,13 +132,6 @@ export function createLiveSlack(options: LiveSlackOptions): LiveSlack {
         if (type !== "events_api" || !body || typeof body !== "object") return
         const envelope = body as { event_id?: unknown; event?: Record<string, unknown> }
         const eventId = typeof envelope.event_id === "string" ? envelope.event_id : undefined
-        if (eventId) {
-          if (seen.has(eventId)) {
-            options.logger.info("slack.dedupe", { eventId })
-            return
-          }
-          seen.add(eventId)
-        }
         const payload = envelope.event
         if (!payload) return
         const user = typeof payload.user === "string" ? payload.user : undefined
@@ -146,7 +139,9 @@ export function createLiveSlack(options: LiveSlackOptions): LiveSlack {
           options.logger.warn("slack.not_allowed", { user: user ?? "(none)" })
           return
         }
-        const message = readMessageEvent(payload)
+        // The event id travels with the message: the relay dedupes it against the
+        // store, so a restart or a second relay copy cannot handle it twice.
+        const message = readMessageEvent(payload, eventId)
         if (message) await options.onMessage?.(message)
       })
       await socket.start()

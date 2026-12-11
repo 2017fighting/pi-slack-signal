@@ -15,6 +15,7 @@ import {
   type ReplyAckFrame,
   type ReplyFrame,
   type SettledFrame,
+  type SessionEndFrame,
   type SessionFrame,
 } from "@pi-slack-signal/protocol"
 import type { Logger } from "@pi-slack-signal/core"
@@ -46,6 +47,8 @@ interface PendingAsk {
   questions: AskQuestion[]
   openedAt: number
   posted: boolean
+  /** The questions as sent, previews included, so a re-announce repeats them verbatim. */
+  sent: AskQuestion[] | undefined
   timer: ReturnType<typeof setTimeout> | undefined
   resultTimer: ReturnType<typeof setTimeout> | undefined
 }
@@ -121,7 +124,13 @@ export interface SignalController {
   readonly instanceId: string
   readonly sessionId: string
   readonly connected: boolean
-  stop(): void
+  /**
+   * End this session. `session.end` goes out while the socket is still open,
+   * so the relay can expire this instance's pending messages before the
+   * presence record disappears; then the socket closes and no reconnect is
+   * scheduled. `reason` is pi's own shutdown reason.
+   */
+  stop(reason?: string): void
 }
 
 /**
@@ -178,8 +187,22 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
     get connected() {
       return connected
     },
-    stop() {
+    stop(reason = "shutdown") {
+      if (closed) return
       closed = true
+      // Best effort and before `closed` blocks anything: the relay learns the
+      // session is over from this frame rather than from a socket close, which
+      // a crash would give it too, with no way to tell the two apart.
+      if (connected && instanceId) {
+        send({
+          v: FRAME_VERSION,
+          type: "session.end",
+          instanceId,
+          sessionId,
+          reason,
+          endedAt: now(),
+        } satisfies SessionEndFrame)
+      }
       clearPendingTimers()
       notices.clear()
       for (const unsub of unsubscribers) unsub()
@@ -187,6 +210,7 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
       socket?.close(1000, "session ended")
       socket = undefined
       connected = false
+      logger.info("session.end", { instanceId, sessionId, reason })
     },
   }
 
@@ -270,6 +294,28 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
     pi.sendUserMessage(frame.text, { expandPromptTemplates: false })
   }
 
+  const reopenOpenAsks = (): void => {
+    if (closed || !current) return
+    for (const entry of pendingAsks.values()) {
+      // Only a questionnaire the relay has already seen is re-announced: one
+      // still inside its delay has no message to restore.
+      if (!entry.posted || !entry.sent) continue
+      const frame: AskOpenFrame = {
+        v: FRAME_VERSION,
+        type: "ask.open",
+        instanceId,
+        sessionId,
+        machine,
+        cwd: current.cwd,
+        toolCallId: entry.toolCallId,
+        questions: entry.sent,
+        openedAt: entry.openedAt,
+      }
+      send(frame)
+      logger.info("ask.reopen", { instanceId, sessionId, toolCallId: entry.toolCallId })
+    }
+  }
+
   const connect = (facts: SessionFacts): void => {
     if (closed || socket) return
     const { cwd } = facts
@@ -316,6 +362,10 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
           sessionId,
           connectedAt: new Date(now()).toISOString(),
         })
+        // A dropped connection can outlive a question: every questionnaire the
+        // relay has already posted is announced again under the same tool call,
+        // so it reuses its message instead of posting a second one.
+        reopenOpenAsks()
         return
       }
       if (frame.type === "ping") {
@@ -388,8 +438,9 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
     running = true
   })
 
-  pi.on("session_shutdown", () => {
-    controller.stop()
+  pi.on("session_shutdown", (event) => {
+    const shutdown = event as { reason?: string }
+    controller.stop(shutdown.reason ?? "shutdown")
   })
 
   pi.on("agent_settled", async (event, ctx) => {
@@ -436,6 +487,7 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
         questions: parsed.questions,
         openedAt: now(),
         posted: false,
+        sent: undefined,
         timer: undefined,
         resultTimer: undefined,
       }
@@ -444,6 +496,7 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
         if (closed || !pendingAsks.has(parsed.toolCallId)) return
         if (!connected || !current) return
         entry.posted = true
+        entry.sent = withPreviews(entry.questions, entry.toolCallId, previews)
         const frame: AskOpenFrame = {
           v: FRAME_VERSION,
           type: "ask.open",
@@ -452,7 +505,7 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
           machine,
           cwd: current.cwd,
           toolCallId: entry.toolCallId,
-          questions: withPreviews(entry.questions, entry.toolCallId, previews),
+          questions: entry.sent,
           openedAt: entry.openedAt,
         }
         send(frame)

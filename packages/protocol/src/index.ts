@@ -152,6 +152,20 @@ export interface AskClosedFrame extends FrameBase {
   closedAt: number
 }
 
+/**
+ * Plugin -> relay: this session is over, so every pending message of the
+ * instance stops being answerable. The relay expires them and drops the
+ * presence record; the plugin closes its socket right after this frame.
+ */
+export interface SessionEndFrame extends FrameBase {
+  type: "session.end"
+  instanceId: string
+  sessionId: string
+  /** pi's own shutdown reason: `quit`, `reload`, `new`, `resume` or `fork`. */
+  reason: string
+  endedAt: number
+}
+
 export interface PingFrame extends FrameBase {
   type: "ping"
   at: number
@@ -202,6 +216,7 @@ export type PluginFrame =
   | AskClosedFrame
   | SettledFrame
   | ReplyAckFrame
+  | SessionEndFrame
   | PongFrame
 
 /** Frames a relay may send. */
@@ -217,6 +232,7 @@ const PLUGIN_TYPES = new Set([
   "ask.closed",
   "settled",
   "reply.ack",
+  "session.end",
   "pong",
 ])
 const RELAY_TYPES = new Set(["hello.ok", "ask.answer", "reply", "ping"])
@@ -357,6 +373,10 @@ export function decodePluginFrame(raw: string): PluginFrame | undefined {
       if (parsed.code !== undefined && !REPLY_ACK_CODES.has(parsed.code as ReplyAckCode)) return undefined
       if (parsed.reason !== undefined && !isString(parsed.reason)) return undefined
       return parsed as unknown as ReplyAckFrame
+    case "session.end":
+      if (!isString(parsed.instanceId) || !isString(parsed.sessionId) || !isString(parsed.reason)) return undefined
+      if (typeof parsed.endedAt !== "number") return undefined
+      return parsed as unknown as SessionEndFrame
     case "pong":
       return parsed as unknown as PongFrame
     default:

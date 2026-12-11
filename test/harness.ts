@@ -30,6 +30,10 @@ export interface HarnessOptions {
   relayHeartbeatMs?: number
   /** How long the relay lets an instance stay silent before it is gone. */
   staleAfterMs?: number
+  /** How often the relay looks for a silent instance, so a test need not wait 15 s. */
+  sweepMs?: number
+  /** A fast retry policy, so a rate-limit test need not wait out the real backoff. */
+  retry?: { attempts: number; baseBackoffMs: number; maxBackoffMs: number }
   /** How long the extension waits for `tool_result` after `blocked: false` before degrading. */
   resultWaitMs?: number
 }
@@ -157,7 +161,28 @@ export interface Harness {
   postTexts(): string[]
   updateTexts(): string[]
   extensionLog(): LogLine[]
+  /**
+   * A second pi session on the same machine, dialling the same relay with its
+   * own instance. It has its own host, its own questions and its own answers,
+   * and nothing it does can answer the first session's message.
+   */
+  secondSession(): SessionRig
   close(): Promise<void>
+}
+
+/** One pi process driving the bridge, so two can be driven side by side. */
+export interface SessionRig {
+  readonly sessionId: string
+  startSession(mode?: string): void
+  readonly instanceId: string
+  /** Every user message this session injected. */
+  readonly userMessages: InjectedUserMessage[]
+  /** The external answer this session's question plugin accepted, if it won. */
+  readonly emittedAnswers: Array<Record<string, unknown>>
+  openQuestion(input: { toolCallId: string; questions: AskPromptQuestion[] }): OpenQuestionHandle
+  /** Answer a question by its `toolCallId`, whichever Slack message carries it. */
+  signal(): SignalController
+  stop(): void
 }
 
 export interface PausedCall {
@@ -176,6 +201,13 @@ export interface Slack extends SlackSurface {
   ephemerals: SlackEphemeral[]
   /** Hold the next `postMessage` in flight until `release()` is called, simulating Slack HTTP latency. */
   pauseNextPost(): PausedCall
+  /**
+   * Make the next `postMessage` calls fail the way Slack's API does: a rate
+   * limit (`retryAfterMs`) or a transient 5xx when it is omitted.
+   */
+  failNextPost(options: { times?: number; retryAfterMs?: number }): void
+  /** How many `postMessage` calls have been attempted, failures included. */
+  readonly postAttempts: number
 }
 
 export async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
@@ -205,6 +237,8 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
       slack,
       heartbeatMs: options.relayHeartbeatMs ?? 15_000,
       staleAfterMs: options.staleAfterMs,
+      sweepMs: options.sweepMs,
+      ...(options.retry ? { retry: options.retry } : {}),
       onFrame: (direction, frame) => frames.push({ direction, frame }),
       logger: relayLogger,
     })
@@ -225,6 +259,22 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
     logFile,
     resultWaitMs: options.resultWaitMs,
   })
+
+  const secondary = () => {
+    const host2 = fakePiHost({ cwd: options.cwd ?? "/workspace/demo", sessionId: "b2c3d4e5-0000-4000-8000-000000000001" })
+    const controller2 = createSignal(host2.pi, {
+      env: {
+        PISIG_URL: relay.url,
+        PISIG_MACHINE: "dev-box",
+        ...options.env,
+        ...(options.env && "PISIG_TOKEN" in options.env ? {} : { PISIG_TOKEN: TEST_TOKEN }),
+      },
+      logFile,
+      resultWaitMs: options.resultWaitMs,
+    })
+    return { host: host2, controller: controller2 }
+  }
+  const dynamic: Array<{ host: FakePiHost; controller: SignalController }> = []
 
   const dispatchInteraction = async (interaction: SlackInteraction): Promise<AckResult> => {
     const started = Date.now()
@@ -336,8 +386,25 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
     postTexts: () => slack.posts.map((post) => [post.text, ...flatBlocks(post.blocks)].join("\n")),
     updateTexts: () => slack.updates.map((upd) => [upd.text, ...flatBlocks(upd.blocks)].join("\n")),
     extensionLog: () => readLog(logFile),
+    secondSession: () => {
+      const { host: host2, controller: controller2 } = secondary()
+      dynamic.push({ host: host2, controller: controller2 })
+      return {
+        sessionId: "b2c3d4e5-0000-4000-8000-000000000001",
+        startSession: (mode = "tui") => host2.startSession(mode),
+        get instanceId() {
+          return controller2.instanceId
+        },
+        userMessages: host2.userMessages,
+        emittedAnswers: host2.emittedAnswers,
+        openQuestion: (input) => host2.openQuestion(input),
+        signal: () => controller2,
+        stop: () => controller2.stop(),
+      }
+    },
     close: async () => {
       controller.stop()
+      for (const { controller: extra } of dynamic) extra.stop()
       await relay.close()
       rmSync(agentDir, { recursive: true, force: true })
     },
@@ -400,12 +467,22 @@ function findButton(blocks: unknown): { action_id: string; value: string } | und
 
 export function fakeSlack(): Slack {
   let pendingPause: { markStarted: () => void; gate: Promise<void> } | undefined
+  let failPosts = 0
+  let failRetryAfterMs: number | undefined
+  let postAttempts = 0
   const slack: Slack = {
     posts: [],
     opens: [],
     updates: [],
     modals: [],
     ephemerals: [],
+    failNextPost({ times = 1, retryAfterMs } = {}) {
+      failPosts = times
+      failRetryAfterMs = retryAfterMs
+    },
+    get postAttempts() {
+      return postAttempts
+    },
     pauseNextPost() {
       let markStarted!: () => void
       let release!: () => void
@@ -423,6 +500,17 @@ export function fakeSlack(): Slack {
       return { channelId: `D${slack.opens.length}` }
     },
     async postMessage(input) {
+      postAttempts += 1
+      if (failPosts > 0) {
+        failPosts -= 1
+        if (failRetryAfterMs !== undefined) {
+          throw Object.assign(new Error("An API error occurred: ratelimited"), {
+            code: "ratelimited",
+            retryAfter: failRetryAfterMs / 1000,
+          })
+        }
+        throw Object.assign(new Error("An API error occurred: internal_error"), { status: 503 })
+      }
       if (pendingPause) {
         const pause = pendingPause
         pendingPause = undefined
