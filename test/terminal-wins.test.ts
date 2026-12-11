@@ -257,7 +257,7 @@ describe("post/answer race", () => {
     })
 
     // Confirm `ask.closed` has already reached the relay before `postMessage` resolves.
-    await waitUntil(() => harness.frames.some((f) => f.frame.type === "ask.closed"), "ask.closed frame")
+    await waitUntil(() => harness!.frames.some((f) => f.frame.type === "ask.closed"), "ask.closed frame")
     await Bun.sleep(20)
 
     // Now Slack finishes posting the message.
@@ -290,7 +290,7 @@ describe("post/answer race", () => {
     await pausedPost.started
 
     handle.settleInTerminal({ cancelled: true, answers: [] })
-    await waitUntil(() => harness.frames.some((f) => f.frame.type === "ask.closed"), "ask.closed frame")
+    await waitUntil(() => harness!.frames.some((f) => f.frame.type === "ask.closed"), "ask.closed frame")
     await Bun.sleep(20)
 
     pausedPost.release()
