@@ -179,6 +179,10 @@ export interface Harness {
   dropConnections(): void
   /** Stop the relay and start a fresh one on the same port sharing the same store. */
   restartRelay(): Promise<void>
+  /** Advance the fake Valkey store's TTL clock, driving presence/record expiry without reaching into the store. */
+  advanceStoreClock(ms: number): void
+  /** Query the relay's `/healthz` endpoint directly. */
+  health(): Promise<{ status: number; body: Record<string, unknown> }>
   waitForPosts(count: number): Promise<void>
   waitForUpdates(count: number): Promise<void>
   waitForEphemerals(count: number): Promise<void>
@@ -241,14 +245,8 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
   mkdirSync(agentDir, { recursive: true })
   const logFile = join(agentDir, "pi-slack-signal.log")
 
-  const store = options.storePing === false
-    ? {
-        ...memoryStore(),
-        ping: async () => {
-          throw new Error("valkey unreachable")
-        },
-      }
-    : memoryStore()
+  let storeNow = Date.now()
+  const store = ttlStore(memoryStore(), () => storeNow, options.storePing === false)
   const logLines: LogLine[] = []
   const frames: Array<{ direction: "in" | "out"; frame: { v: number; type: string } }> = []
   const slack = fakeSlack()
@@ -413,6 +411,13 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
         "extension to reconnect to restarted relay",
         5000,
       )
+    },
+    advanceStoreClock: (ms) => {
+      storeNow += ms
+    },
+    health: async () => {
+      const response = await fetch(new URL("/healthz", relay.url.replace(/^ws/, "http")))
+      return { status: response.status, body: (await response.json()) as Record<string, unknown> }
     },
     waitForPosts: (count) => waitUntil(() => slack.posts.length >= count, `${count} Slack post(s)`),
     waitForUpdates: (count) => waitUntil(() => slack.updates.length >= count, `${count} Slack update(s)`),
@@ -993,4 +998,106 @@ export function findButtons(blocks: unknown): Array<{ action_id?: string; text?:
   }
   walk(blocks)
   return buttons
+}
+
+const PRESENCE_TTL_MS = 90_000
+const RECORD_TTL_MS = 7 * 24 * 60 * 60 * 1000
+const DEDUPE_TTL_MS = 60 * 60 * 1000
+
+/**
+ * Wraps the in-memory store with Valkey's sliding TTLs driven by a test clock,
+ * so expiry and offline states are exercised through the harness boundary.
+ */
+function ttlStore(base: Store, now: () => number, failPing: boolean): Store {
+  const presenceExpires = new Map<string, number>()
+  const dmExpires = new Map<string, number>()
+  const questionExpires = new Map<string, number>()
+  const noticeExpires = new Map<string, number>()
+  const threadExpires = new Map<string, number>()
+  const dedupeExpires = new Map<string, number>()
+
+  const alive = (map: Map<string, number>, key: string): boolean => {
+    const expiresAt = map.get(key)
+    if (expiresAt === undefined) return false
+    if (expiresAt <= now()) {
+      map.delete(key)
+      return false
+    }
+    return true
+  }
+
+  return {
+    async ping() {
+      if (failPing) throw new Error("valkey unreachable")
+      return base.ping()
+    },
+    async putPresence(presence) {
+      await base.putPresence(presence)
+      presenceExpires.set(presence.instanceId, now() + PRESENCE_TTL_MS)
+    },
+    async listPresence() {
+      const all = await base.listPresence()
+      return all.filter((entry) => alive(presenceExpires, entry.instanceId))
+    },
+    async getPresence(instanceId) {
+      if (!alive(presenceExpires, instanceId)) return undefined
+      return base.getPresence(instanceId)
+    },
+    async touchPresence(instanceId, at) {
+      if (!alive(presenceExpires, instanceId)) return
+      await base.touchPresence(instanceId, at)
+      presenceExpires.set(instanceId, now() + PRESENCE_TTL_MS)
+    },
+    async removePresence(instanceId) {
+      presenceExpires.delete(instanceId)
+      return base.removePresence(instanceId)
+    },
+    async getDmChannel(userId) {
+      if (!alive(dmExpires, userId)) return undefined
+      return base.getDmChannel(userId)
+    },
+    async putDmChannel(userId, channelId) {
+      await base.putDmChannel(userId, channelId)
+      dmExpires.set(userId, now() + RECORD_TTL_MS)
+    },
+    async putQuestion(question) {
+      await base.putQuestion(question)
+      const expiresAt = now() + RECORD_TTL_MS
+      questionExpires.set(question.toolCallId, expiresAt)
+      threadExpires.set(`${question.channel}:${question.ts}`, expiresAt)
+    },
+    async getQuestion(toolCallId) {
+      if (!alive(questionExpires, toolCallId)) return undefined
+      return base.getQuestion(toolCallId)
+    },
+    async listQuestions() {
+      const all = await base.listQuestions()
+      return all.filter((entry) => alive(questionExpires, entry.toolCallId))
+    },
+    async putNotice(notice) {
+      await base.putNotice(notice)
+      const expiresAt = now() + RECORD_TTL_MS
+      noticeExpires.set(notice.noticeId, expiresAt)
+      threadExpires.set(`${notice.channel}:${notice.ts}`, expiresAt)
+    },
+    async getNotice(noticeId) {
+      if (!alive(noticeExpires, noticeId)) return undefined
+      return base.getNotice(noticeId)
+    },
+    async consumeNotice(noticeId, reply, at) {
+      if (!alive(noticeExpires, noticeId)) return false
+      const consumed = await base.consumeNotice(noticeId, reply, at)
+      if (consumed) noticeExpires.set(noticeId, now() + RECORD_TTL_MS)
+      return consumed
+    },
+    async getThreadOwner(channel, ts) {
+      if (!alive(threadExpires, `${channel}:${ts}`)) return undefined
+      return base.getThreadOwner(channel, ts)
+    },
+    async claimEvent(eventId) {
+      if (alive(dedupeExpires, eventId)) return false
+      dedupeExpires.set(eventId, now() + DEDUPE_TTL_MS)
+      return true
+    },
+  }
 }
