@@ -42,6 +42,8 @@ export interface Harness {
   /** Fire `agent_settled` for the current run. */
   settle(options?: { aborted?: boolean; text?: string }): Promise<void>
   waitForConnect(): Promise<void>
+  /** Cut every live plugin socket, the way a dropped connection would. */
+  dropConnections(): void
   waitForPosts(count: number): Promise<void>
   postTexts(): string[]
   extensionLog(): LogLine[]
@@ -112,6 +114,7 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
       await host.settled(aborted)
     },
     waitForConnect: () => waitUntil(() => frames.some((f) => f.frame.type === "session"), "the session frame"),
+    dropConnections: () => relay.dropConnections(),
     waitForPosts: (count) => waitUntil(() => slack.posts.length >= count, `${count} Slack post(s)`),
     postTexts: () => slack.posts.map((post) => [post.text, ...flatBlocks(post.blocks)].join("\n")),
     extensionLog: () => readLog(logFile),

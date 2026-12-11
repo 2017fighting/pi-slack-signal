@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { startHarness, type Harness } from "./harness.ts"
+import { startHarness, waitUntil, type Harness } from "./harness.ts"
 
 let harness: Harness | undefined
 
@@ -46,5 +46,43 @@ describe("presence over the wire", () => {
     await Bun.sleep(50)
 
     expect(harness.frames.filter((f) => f.frame.type === "hello")).toHaveLength(1)
+  })
+})
+
+describe("a dropped connection", () => {
+  test("reattaches with the same instance id, so the relay sees one instance and not two", async () => {
+    harness = await startHarness()
+    harness.startSession("tui")
+    await harness.waitForConnect()
+    const instanceId = harness.signal().instanceId
+
+    harness.dropConnections()
+    await waitUntil(
+      () => harness!.frames.filter((f) => f.frame.type === "hello").length === 2,
+      "the plugin to dial again",
+    )
+    await harness.waitForConnect()
+
+    const hellos = harness.frames.filter((f) => f.frame.type === "hello")
+    expect(hellos).toHaveLength(2)
+    expect((hellos[0]!.frame as unknown as { instanceId: string }).instanceId).toBe(instanceId)
+    expect((hellos[1]!.frame as unknown as { instanceId: string }).instanceId).toBe(instanceId)
+  })
+
+  test("still posts a notice after reattaching", async () => {
+    harness = await startHarness()
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    harness.dropConnections()
+    await waitUntil(
+      () => harness!.frames.filter((f) => f.frame.type === "hello").length === 2,
+      "the plugin to dial again",
+    )
+    await harness.waitForConnect()
+
+    await harness.settle({ text: "after the drop" })
+    await harness.waitForPosts(1)
+    expect(harness.postTexts()[0]).toContain("after the drop")
   })
 })

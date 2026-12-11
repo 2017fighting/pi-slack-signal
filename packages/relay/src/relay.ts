@@ -42,6 +42,8 @@ export interface Relay {
   readonly url: string
   ready(): Promise<void>
   close(): Promise<void>
+  /** Cut every live plugin socket, as a network drop or a restart does. */
+  dropConnections(): void
 }
 
 interface SocketData {
@@ -234,6 +236,9 @@ export function createRelay(options: RelayOptions): Relay {
     url,
     async ready() {
       log("relay.listening", { port: server.port })
+    },
+    dropConnections() {
+      for (const socket of [...sockets.values()]) socket.close(1006, "dropped")
     },
     async close() {
       clearInterval(heartbeat)
