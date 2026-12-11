@@ -36,7 +36,14 @@ export interface AskPromptQuestion {
   question: string
   header: string
   multiSelect: boolean
-  options: Array<{ label: string; description: string; hasPreview: boolean }>
+  options: Array<{ label: string; description: string; hasPreview: boolean; preview?: string }>
+}
+
+/** One question's modal submission, in the shape Slack posts back for its blocks. */
+export interface ModalAnswerInput {
+  /** Radio value for a single-select question; checkbox values for a multi-select one. */
+  optionIndexes?: number[]
+  text?: string
 }
 
 export interface OpenQuestionHandle {
@@ -75,14 +82,28 @@ export interface Harness {
   startSession(mode?: string): void
   /** Fire `agent_settled` for the current run. */
   settle(options?: { aborted?: boolean; text?: string }): Promise<void>
-  /** Open a questionnaire on the bus the way `ask_user_question` does in `pi-switch`. */
-  openQuestion(input: { toolCallId: string; questions: AskPromptQuestion[] }): OpenQuestionHandle
+  /**
+   * Open a questionnaire the way `ask_user_question` does: pi's `tool_call` with
+   * the full input (previews included), then the plugin's prompt event, which
+   * carries only `hasPreview`. `withToolCall: false` models a preview join that
+   * never had its tool call to join against.
+   */
+  openQuestion(input: { toolCallId: string; questions: AskPromptQuestion[]; withToolCall?: boolean }): OpenQuestionHandle
   /** Click the Answer button on a posted DM message (reads action_id/value from the rendered button). */
   clickAnswer(postIndex?: number, options?: { userId?: string; triggerId?: string }): Promise<AckResult>
   /** Close the most recently opened modal without submitting. */
   closeModal(options?: { userId?: string }): Promise<AckResult>
-  /** Submit the most recently opened modal with an optional radio option index and/or free text. */
-  submitModal(input: { optionIndex?: number; text?: string; userId?: string }): Promise<AckResult>
+  /**
+   * Submit the most recently opened modal. `optionIndex`/`text` are the
+   * single-question shorthand; `answers` fills one entry per question, in
+   * authored order, and is the shape a four-question modal produces.
+   */
+  submitModal(input: {
+    optionIndex?: number
+    text?: string
+    answers?: ModalAnswerInput[]
+    userId?: string
+  }): Promise<AckResult>
   waitForConnect(): Promise<void>
   /** Cut every live plugin socket, the way a dropped connection would. */
   dropConnections(): void
@@ -210,33 +231,17 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
         privateMetadata: String(modal.view.private_metadata ?? ""),
       })
     },
-    submitModal: async ({ optionIndex, text, userId }) => {
+    submitModal: async ({ optionIndex, text, answers, userId }) => {
       const modal = slack.modals.at(-1)
       if (!modal) throw new Error("no opened modal to submit")
       const blocks = modal.view.blocks as Array<{
         block_id?: string
         element?: { type?: string; action_id?: string; options?: Array<{ value: string }> }
       }>
-      const radioBlock = blocks.find((b) => b.element?.type === "radio_buttons")
-      const textBlock = blocks.find((b) => b.element?.type === "plain_text_input")
-      const values: Record<string, Record<string, SlackInputValue>> = {}
-      if (radioBlock?.block_id && radioBlock.element?.action_id) {
-        const picked = optionIndex !== undefined ? radioBlock.element.options?.[optionIndex] : undefined
-        values[radioBlock.block_id] = {
-          [radioBlock.element.action_id]: {
-            type: "radio_buttons",
-            selected_option: picked ? { value: picked.value } : null,
-          },
-        }
-      }
-      if (textBlock?.block_id && textBlock.element?.action_id) {
-        values[textBlock.block_id] = {
-          [textBlock.element.action_id]: {
-            type: "plain_text_input",
-            value: text ?? null,
-          },
-        }
-      }
+      const values = modalValues(
+        blocks,
+        answers ?? [{ optionIndexes: optionIndex === undefined ? [] : [optionIndex], ...(text === undefined ? {} : { text }) }],
+      )
       return dispatchInteraction({
         type: "view_submission",
         userId: userId ?? TEST_USER,
@@ -363,7 +368,59 @@ interface FakePiHost {
   startSession(mode: string): void
   settled(aborted: boolean): Promise<void>
   setLastAssistantText(text: string): void
-  openQuestion(input: { toolCallId: string; questions: AskPromptQuestion[] }): OpenQuestionHandle
+  openQuestion(input: { toolCallId: string; questions: AskPromptQuestion[]; withToolCall?: boolean }): OpenQuestionHandle
+}
+
+/**
+ * Slack's `view.state.values` for a submitted modal, built from the blocks the
+ * relay actually opened. A question's choice block is whichever control its
+ * element type names: a radio group or a checkbox group.
+ */
+function modalValues(
+  blocks: Array<{
+    block_id?: string
+    element?: { type?: string; action_id?: string; options?: Array<{ value: string }> }
+  }>,
+  answers: ModalAnswerInput[],
+): Record<string, Record<string, SlackInputValue>> {
+  const values: Record<string, Record<string, SlackInputValue>> = {}
+  const choiceBlocks = blocks.filter((b) => b.element?.type === "radio_buttons" || b.element?.type === "check_boxes")
+  const textBlocks = blocks.filter((b) => b.element?.type === "plain_text_input")
+
+  choiceBlocks.forEach((block, index) => {
+    if (!block.block_id || !block.element?.action_id) return
+    const answer = answers[index]
+    const picked = (answer?.optionIndexes ?? [])
+      .map((optionIndex) => block.element?.options?.[optionIndex]?.value)
+      .filter((value): value is string => typeof value === "string")
+    if (block.element.type === "check_boxes") {
+      values[block.block_id] = {
+        [block.element.action_id]: {
+          type: "check_boxes",
+          selected_options: picked.map((value) => ({ value })),
+        },
+      }
+      return
+    }
+    values[block.block_id] = {
+      [block.element.action_id]: {
+        type: "radio_buttons",
+        selected_option: picked.length > 0 ? { value: picked[0]! } : null,
+      },
+    }
+  })
+
+  textBlocks.forEach((block, index) => {
+    if (!block.block_id || !block.element?.action_id) return
+    values[block.block_id] = {
+      [block.element.action_id]: {
+        type: "plain_text_input",
+        value: answers[index]?.text ?? null,
+      },
+    }
+  })
+
+  return values
 }
 
 /** A pi that is only what this extension touches: its events, its ctx, its session. */
@@ -565,7 +622,7 @@ function fakePiHost(input: { cwd: string; sessionId: string }): FakePiHost {
       void dispatch("session_start", { type: "session_start", reason: "startup" })
     },
     settled: (aborted) => dispatch("agent_settled", { type: "agent_settled", aborted }),
-    openQuestion: ({ toolCallId, questions }) => {
+    openQuestion: ({ toolCallId, questions, withToolCall = true }) => {
       const entry: GateEntry = {
         toolCallId,
         questions,
@@ -573,7 +630,30 @@ function fakePiHost(input: { cwd: string; sessionId: string }): FakePiHost {
         settled: false,
       }
       openQuestions.set(toolCallId, entry)
-      bus.emit("rpiv:ask-user:prompt", { toolCallId, questions })
+
+      // pi fires `tool_call` before the tool executes, with the input as the
+      // model authored it: the only place an option's preview body exists.
+      if (withToolCall) {
+        void dispatch("tool_call", {
+          type: "tool_call",
+          toolName: "ask_user_question",
+          toolCallId,
+          input: { questions },
+        })
+      }
+
+      // The plugin's own prompt event carries `hasPreview` and never the body.
+      bus.emit("rpiv:ask-user:prompt", {
+        toolCallId,
+        questions: questions.map((q) => ({
+          ...q,
+          options: q.options.map(({ label, description, hasPreview, preview }) => ({
+            label,
+            description,
+            hasPreview: hasPreview || typeof preview === "string",
+          })),
+        })),
+      })
       bus.emit("rpiv:ask-user:blocked", { active: true, toolCallId })
       return {
         toolCallId,
