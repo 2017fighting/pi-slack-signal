@@ -30,6 +30,12 @@ export interface QuestionRecord {
   channel: string
   ts: string
   state: QuestionState
+  /**
+   * True when a `not_found` verdict provisionally closed the card before
+   * `ask.closed` arrived, so the following `ask.closed` still edits the DM
+   * with the terminal's answers or cancellation.
+   */
+  awaitingClosed?: boolean
   questions: AskQuestion[]
   openedAt: number
   updatedAt: number

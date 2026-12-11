@@ -752,7 +752,7 @@ export function createRelay(options: RelayOptions): Relay {
     const userId = pending?.userId ?? options.allowedUserId
     if (frame.code === "not_found") {
       if (record.state === "pending") {
-        await store.putQuestion({ ...record, state: "answered-terminal", updatedAt: now() })
+        await store.putQuestion({ ...record, state: "answered-terminal", awaitingClosed: true, updatedAt: now() })
         await updateMessage({
           channel: record.channel,
           ts: record.ts,
@@ -805,7 +805,7 @@ export function createRelay(options: RelayOptions): Relay {
       log("ask.closed.skipped", { instanceId: frame.instanceId, toolCallId: frame.toolCallId, reason: "missing" })
       return
     }
-    if (record.state !== "pending") {
+    if (record.state !== "pending" && !record.awaitingClosed) {
       log("ask.closed.skipped", {
         instanceId: frame.instanceId,
         toolCallId: frame.toolCallId,
@@ -815,9 +815,10 @@ export function createRelay(options: RelayOptions): Relay {
       return
     }
 
+    const { awaitingClosed: _cleared, ...base } = record
     const shortSessionId = record.sessionId.slice(0, 8)
     if (frame.outcome === "cancelled") {
-      await store.putQuestion({ ...record, state: "cancelled-terminal", updatedAt: now() })
+      await store.putQuestion({ ...base, state: "cancelled-terminal", updatedAt: now() })
       await updateMessage({
         channel: record.channel,
         ts: record.ts,
@@ -844,7 +845,7 @@ export function createRelay(options: RelayOptions): Relay {
     }
 
     if (frame.outcome === "unknown") {
-      await store.putQuestion({ ...record, state: "answered-terminal", updatedAt: now() })
+      await store.putQuestion({ ...base, state: "answered-terminal", updatedAt: now() })
       await updateMessage({
         channel: record.channel,
         ts: record.ts,
@@ -871,7 +872,7 @@ export function createRelay(options: RelayOptions): Relay {
       return
     }
 
-    await store.putQuestion({ ...record, state: "answered-terminal", updatedAt: now() })
+    await store.putQuestion({ ...base, state: "answered-terminal", updatedAt: now() })
     await updateMessage({
       channel: record.channel,
       ts: record.ts,
