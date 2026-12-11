@@ -1,8 +1,5 @@
 # PiSlackSignal — Product Spec
 
-**Companion:** `SPEC.md` at the repository root holds the technical decisions (protocol,
-schema, data model, deployment). This document is the product-facing one.
-
 ## Problem Statement
 
 I run `pi` in a terminal on my own machine. When it needs a decision it opens
@@ -149,7 +146,7 @@ single Slack DM with the user: a decision pi is blocked on, and the end of a run
 
 **Shape.** Two processes and one shared store: a pi extension (inside pi, on the machine
 that hosts the agent) and a relay (always on, in the homelab), with state in the shared
-Valkey. The pi side dials out; nothing on the machine listens. Recorded in `SPEC.md` §3.
+Valkey. The pi side dials out; nothing on the machine listens.
 
 **Integration surface.** The extension consumes the question plugin's public events
 (`rpiv:ask-user:prompt`, `answer-result`, `blocked`), pi's own `tool_call`, `tool_result`,
@@ -243,5 +240,5 @@ ticket owns the crash/restart/replay cases, which are the ones a happy-path suit
 - The plugin's answer path is the only place where a Slack action reaches the agent, and it
   travels as upstream's answer payload. Any future "action" must be a new, explicit frame —
   never a wider interpretation of text.
-- `SPEC.md` §15 lists the open questions that do not block the tickets (multi-user, a future
-  upstream `preview` field, other sinks).
+- The open questions that do not block the tickets (multi-user, a future upstream `preview`
+  field, other sinks) stay open in the ticket comments until they become work.
