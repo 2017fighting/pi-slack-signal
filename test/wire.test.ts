@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { startHarness, TEST_TOKEN, waitUntil, type Harness } from "./harness.ts"
-import { FRAME_VERSION } from "../packages/protocol/src/index.ts"
+import { decodePluginFrame, decodeRelayFrame, FRAME_VERSION } from "../packages/protocol/src/index.ts"
 
 let harness: Harness | undefined
 
@@ -197,5 +197,51 @@ describe("logging the transitions", () => {
       expect(["debug", "info", "warn", "error"]).toContain(line.level)
       expect(typeof line.event).toBe("string")
     }
+  })
+})
+
+describe("frame decoders", () => {
+  test("decodePluginFrame rejects malformed pong frames and accepts numeric at", () => {
+    expect(decodePluginFrame(JSON.stringify({ v: FRAME_VERSION, type: "pong" }))).toBeUndefined()
+    for (const badAt of ["1700000000000", null, true, {}, []]) {
+      expect(decodePluginFrame(JSON.stringify({ v: FRAME_VERSION, type: "pong", at: badAt }))).toBeUndefined()
+    }
+
+    expect(decodePluginFrame(JSON.stringify({ v: FRAME_VERSION, type: "pong", at: 1700000000000 }))).toEqual({
+      v: FRAME_VERSION,
+      type: "pong",
+      at: 1700000000000,
+    })
+    expect(decodePluginFrame(JSON.stringify({ v: 1, type: "pong", at: 0 }))).toMatchObject({
+      v: 1,
+      type: "pong",
+      at: 0,
+    })
+  })
+
+  test("decodeRelayFrame rejects malformed hello.ok frames and accepts string serverVersion", () => {
+    const valid = {
+      v: FRAME_VERSION,
+      type: "hello.ok",
+      instanceId: "inst-1",
+      heartbeatMs: 15_000,
+      serverVersion: "0.1.0",
+    }
+
+    const { serverVersion: _omitted, ...missingServerVersion } = valid
+    expect(decodeRelayFrame(JSON.stringify(missingServerVersion))).toBeUndefined()
+    for (const badVersion of [123, null, true, {}, []]) {
+      expect(decodeRelayFrame(JSON.stringify({ ...valid, serverVersion: badVersion }))).toBeUndefined()
+    }
+    expect(decodeRelayFrame(JSON.stringify({ ...valid, instanceId: 123 }))).toBeUndefined()
+    expect(decodeRelayFrame(JSON.stringify({ ...valid, heartbeatMs: "15000" }))).toBeUndefined()
+
+    expect(decodeRelayFrame(JSON.stringify(valid))).toEqual({
+      v: FRAME_VERSION,
+      type: "hello.ok",
+      instanceId: "inst-1",
+      heartbeatMs: 15_000,
+      serverVersion: "0.1.0",
+    })
   })
 })

@@ -12,6 +12,7 @@ import {
   type AskVerdictCode,
   type AskVerdictFrame,
   type HelloFrame,
+  type PluginFrame,
   type PongFrame,
   type ReplyAckCode,
   type ReplyAckFrame,
@@ -338,9 +339,9 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
    * command handlers above can send without depending on where this file
    * finishes initialising.
    */
-  function send(frame: object): void {
+  function send(frame: PluginFrame): void {
     if (!socket || socket.readyState !== WebSocket.OPEN) return
-    socket.send(JSON.stringify({ v: FRAME_VERSION, ...frame }))
+    socket.send(JSON.stringify({ ...frame, v: FRAME_VERSION }))
   }
 
   /**
