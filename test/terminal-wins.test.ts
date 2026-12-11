@@ -304,3 +304,139 @@ describe("post/answer race", () => {
     expect((await harness.store.getQuestion("call-post-race-cancel"))?.state).toBe("cancelled-terminal")
   })
 })
+
+describe("stale clicks after a terminal state", () => {
+  test("clicking a stale Answer button after answered-terminal, cancelled-terminal, or degraded close answers ephemerally and sends nothing to pi", async () => {
+    harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" }, resultWaitMs: 60 })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    // 1. Answered in terminal
+    const h1 = harness.openQuestion({ toolCallId: "call-stale-ans", questions: singleQuestion })
+    await harness.waitForPosts(1)
+    h1.settleInTerminal({
+      cancelled: false,
+      answers: [{ questionIndex: 0, kind: "option", answer: "Postgres.js" }],
+    })
+    await harness.waitForUpdates(1)
+
+    const click1 = await harness.clickAnswer(0)
+    expect(click1.acked).toBe(true)
+
+    // 2. Cancelled in terminal
+    const h2 = harness.openQuestion({ toolCallId: "call-stale-cancel", questions: singleQuestion })
+    await harness.waitForPosts(2)
+    h2.settleInTerminal({ cancelled: true, answers: [] })
+    await harness.waitForUpdates(2)
+
+    const click2 = await harness.clickAnswer(1)
+    expect(click2.acked).toBe(true)
+
+    // 3. Degraded missing result
+    const h3 = harness.openQuestion({ toolCallId: "call-stale-missing", questions: singleQuestion })
+    await harness.waitForPosts(3)
+    h3.closeFromTerminal()
+    await harness.waitForUpdates(3)
+
+    const click3 = await harness.clickAnswer(2)
+    expect(click3.acked).toBe(true)
+
+    await Bun.sleep(40)
+
+    // Every stale click opened no modal, sent nothing to pi, and posted an ephemeral `already answered`.
+    expect(harness.slack.modals).toHaveLength(0)
+    expect(harness.emittedAnswers).toHaveLength(0)
+    expect(harness.frames.some((f) => f.frame.type === "ask.answer")).toBe(false)
+    expect(harness.slack.ephemerals).toHaveLength(3)
+    for (const eph of harness.slack.ephemerals) {
+      expect(eph.text.toLowerCase()).toContain("already answered")
+    }
+  })
+})
+
+describe("Slack submit losing the race to a terminal answer", () => {
+  test("is refused by the plugin verdict, edits the message to Already answered, and keeps it even when tool_result follows", async () => {
+    harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    const handle = harness.openQuestion({ toolCallId: "call-lose-race-1", questions: singleQuestion })
+    await harness.waitForPosts(1)
+    const post = harness.slack.posts[0]!
+
+    // User opens the modal in Slack while the question is still pending.
+    await harness.clickAnswer(0)
+    expect(harness.slack.modals).toHaveLength(1)
+
+    // Terminal answers first, closing the question plugin's gate before tool_result arrives.
+    handle.closeFromTerminal()
+
+    // User submits the already-open modal from Slack right after the terminal answered.
+    const ack = await harness.submitModal({ optionIndex: 1 })
+    expect(ack.acked).toBe(true)
+    expect(ack.elapsedMs).toBeLessThan(3000)
+
+    await harness.waitForUpdates(1)
+    await harness.waitForEphemerals(1)
+
+    // The question plugin refused the losing submit; Slack's answer was never applied.
+    expect(handle.externalAnswer).toBeUndefined()
+    const verdict = harness.frames.find((f) => f.frame.type === "ask.verdict")?.frame as unknown as Record<
+      string,
+      unknown
+    >
+    expect(verdict).toMatchObject({
+      v: 1,
+      type: "ask.verdict",
+      toolCallId: "call-lose-race-1",
+      ok: false,
+      code: "not_found",
+    })
+
+    // Pi now fires tool_result for the terminal answer, emitting ask.closed.
+    handle.deliverResult({
+      cancelled: false,
+      answers: [{ questionIndex: 0, kind: "option", answer: "Postgres.js" }],
+    })
+    await waitUntil(() => harness!.frames.some((f) => f.frame.type === "ask.closed"), "ask.closed frame")
+    await Bun.sleep(50)
+
+    // The message remains `Already answered` with no button and no duplicate overwrite.
+    expect(harness.slack.updates).toHaveLength(1)
+    const update = harness.slack.updates[0]!
+    expect(update.channel).toBe(post.channel)
+    expect(update.ts).toBe(post.ts)
+    expect(findButtons(update.blocks)).toHaveLength(0)
+    expect(harness.updateTexts()[0]).toContain("Already answered")
+    expect(harness.slack.ephemerals[0]!.text.toLowerCase()).toContain("already answered")
+  })
+
+  test("submitting an already-open modal after ask.closed already edited the card tells Slack it lost and sends nothing to pi", async () => {
+    harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    const handle = harness.openQuestion({ toolCallId: "call-lose-race-2", questions: singleQuestion })
+    await harness.waitForPosts(1)
+
+    await harness.clickAnswer(0)
+    handle.settleInTerminal({
+      cancelled: false,
+      answers: [{ questionIndex: 0, kind: "option", answer: "Postgres.js" }],
+    })
+    await harness.waitForUpdates(1)
+
+    const ack = await harness.submitModal({ optionIndex: 1 })
+    expect(ack.acked).toBe(true)
+    await harness.waitForEphemerals(1)
+    await Bun.sleep(40)
+
+    expect(handle.externalAnswer).toBeUndefined()
+    expect(harness.emittedAnswers).toHaveLength(0)
+    expect(harness.frames.some((f) => f.frame.type === "ask.answer")).toBe(false)
+    expect(harness.slack.updates).toHaveLength(1)
+    expect(harness.updateTexts()[0]).toContain("Answered in the terminal")
+    expect(harness.updateTexts()[0]).toContain("Postgres.js")
+    expect(harness.slack.ephemerals[0]!.text.toLowerCase()).toContain("already answered")
+  })
+})
