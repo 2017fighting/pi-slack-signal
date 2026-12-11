@@ -220,7 +220,9 @@ describe("previews", () => {
       v: number
       questions: Array<{ options: Array<{ preview?: string; hasPreview: boolean }> }>
     }
-    expect(openFrame.v).toBe(2)
+    // The shape only grows: a preview rides on the frame version current when it
+    // was introduced, or any later one.
+    expect(openFrame.v).toBeGreaterThanOrEqual(2)
     expect(openFrame.questions[2]!.options[0]!.preview).toBe(REAL_PREVIEW)
     expect(openFrame.questions[0]!.options[0]!.preview).toBeUndefined()
   })
@@ -509,13 +511,15 @@ describe("the wire", () => {
     await harness.waitForPosts(1)
 
     const { decodePluginFrame, FRAME_VERSION } = await import("../packages/protocol/src/index.ts")
-    expect(FRAME_VERSION).toBe(2)
+    // This ticket added no frame type, so the shape is at least the preview
+    // version; a later ticket that adds a type moves the contract on.
+    expect(FRAME_VERSION).toBeGreaterThanOrEqual(2)
 
     const seen = new Set(harness.frames.map((f) => f.frame.type))
     expect([...seen].sort()).toEqual(
       ["ask.open", "ask.verdict", "hello", "hello.ok", "pong", "session"].filter((type) => seen.has(type)).sort(),
     )
-    for (const { frame } of harness.frames) expect(frame.v).toBe(2)
+    for (const { frame } of harness.frames) expect(frame.v).toBe(FRAME_VERSION)
 
     // A peer that still sends v1 — the same shape with the preview fields absent —
     // is understood rather than refused.

@@ -17,6 +17,7 @@ import {
   type RelayFrame,
   type ReplyAckFrame,
   type ReplyFrame,
+  type RevokedFrame,
   type SettledFrame,
   type SessionFrame,
   type SessionEndFrame,
@@ -77,6 +78,12 @@ export interface RelayOptions {
   port?: number
   hostname?: string
   token: string
+  /**
+   * Tokens an operator has rotated away. A plugin still presenting one is told
+   * `revoked` rather than closed mutely, so it stops mirroring and its
+   * `/signal:status` can name the reason instead of retrying forever.
+   */
+  revokedTokens?: string[]
   /** The one Slack user allowed to interact. Also the DM's owner. */
   allowedUserId: string
   store: Store
@@ -177,6 +184,21 @@ export function createRelay(options: RelayOptions): Relay {
 
   async function handleHello(socket: ServerWebSocket<SocketData>, frame: HelloFrame): Promise<void> {
     if (frame.token !== options.token) {
+      // A token this relay used to accept and no longer does is a rotation, not
+      // an intrusion: say so in a frame the plugin can act on and report.
+      const rotated = (options.revokedTokens ?? []).includes(frame.token)
+      if (rotated) {
+        socket.data.authed = false
+        send(socket, {
+          v: FRAME_VERSION,
+          type: "revoked",
+          instanceId: frame.instanceId,
+          reason: "token_rotated",
+        } satisfies RevokedFrame)
+        log("auth.revoked", { instanceId: frame.instanceId, reason: "token_rotated" }, "warn")
+        socket.close(CLOSE_UNAUTHORIZED, "revoked")
+        return
+      }
       log("auth.rejected", { instanceId: frame.instanceId }, "warn")
       socket.close(CLOSE_UNAUTHORIZED, "unauthorized")
       return
@@ -926,11 +948,39 @@ export function createRelay(options: RelayOptions): Relay {
     await store.removePresence(frame.instanceId)
   }
 
+  const startedAt = now()
+
+  /**
+   * The probe an operator's platform watches. It answers without Slack: a Slack
+   * outage is not this process being dead, and the platform would restart it
+   * forever for a fault it cannot fix. A Valkey that does not answer is a
+   * degraded relay, because every decision lives there.
+   */
+  async function healthResponse(): Promise<Response> {
+    const valkey = await store
+      .ping()
+      .then(() => "ok" as const)
+      .catch(() => "down" as const)
+    const body = {
+      status: valkey === "ok" ? "ok" : "degraded",
+      version: SERVER_VERSION,
+      valkey,
+      uptimeSeconds: Math.round((now() - startedAt) / 1000),
+      instances: sockets.size,
+    }
+    return new Response(JSON.stringify(body), {
+      status: valkey === "ok" ? 200 : 503,
+      headers: { "content-type": "application/json" },
+    })
+  }
+
   const server = Bun.serve<SocketData>({
     hostname: options.hostname ?? "127.0.0.1",
     port: options.port ?? 0,
     fetch(request, bunServer) {
-      if (new URL(request.url).pathname !== "/ext") {
+      const path = new URL(request.url).pathname
+      if (path === "/healthz") return healthResponse()
+      if (path !== "/ext") {
         return new Response("Not found", { status: 404 })
       }
       if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {

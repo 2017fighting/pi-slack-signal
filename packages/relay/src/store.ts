@@ -36,6 +36,8 @@ export interface QuestionRecord {
 }
 
 export interface Store {
+  /** A round trip to the store: what `/healthz` reports as the Valkey ping. */
+  ping(): Promise<void>
   putPresence(presence: Presence): Promise<void>
   /** Every presence record the store holds, so a silent one can be found. */
   listPresence(): Promise<Presence[]>
@@ -105,6 +107,9 @@ export function memoryStore(): Store {
   const threads = new Map<string, ThreadOwner>()
   const events = new Map<string, number>()
   return {
+    async ping() {
+      // The memory store is in-process: reaching it is the whole check.
+    },
     async putPresence(next) {
       presence.set(next.instanceId, { ...next })
     },

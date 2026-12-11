@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto"
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent"
 import {
+  CLOSE_PROTOCOL,
+  CLOSE_UNAUTHORIZED,
   FRAME_VERSION,
   decodeRelayFrame,
   type AskClosedAnswer,
@@ -14,11 +16,12 @@ import {
   type ReplyAckCode,
   type ReplyAckFrame,
   type ReplyFrame,
+  type RevokedReason,
   type SettledFrame,
   type SessionEndFrame,
   type SessionFrame,
 } from "@pi-slack-signal/protocol"
-import type { Logger } from "@pi-slack-signal/core"
+import { REDACTED, type Logger } from "@pi-slack-signal/core"
 import {
   delayMs,
   extensionLogger,
@@ -40,6 +43,9 @@ const VERDICT_CODES = new Set<AskVerdictCode>(["not_found", "invalid_payload", "
 
 /** Bounded wait for `tool_result` after `blocked: false` before degrading to a status-only edit. */
 export const DEFAULT_RESULT_WAIT_MS = 2_000
+
+/** What `/signal:status` names, so a report can be matched to a build. */
+export const EXTENSION_VERSION = "0.1.0"
 
 /** One questionnaire waiting for its delay timer or already mirrored to the relay. */
 interface PendingAsk {
@@ -124,6 +130,8 @@ export interface SignalController {
   readonly instanceId: string
   readonly sessionId: string
   readonly connected: boolean
+  /** What `/signal:status` prints: the bridge's state in one operator-readable block. */
+  status(): string
   /**
    * End this session. `session.end` goes out while the socket is still open,
    * so the relay can expire this instance's pending messages before the
@@ -146,8 +154,16 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
   const configState = readConfig(env)
   const logPath = options.logFile ?? defaultLogFile(env)
   const logger = extensionLogger(logPath, configState.kind === "configured" ? configState.config.token : undefined)
-  const enabled = (options.enabled ?? true) && isEnabled(env)
+  /** The configured default a session starts from; `/signal:on`/`off` override it for this session only. */
+  const configuredEnabled = (options.enabled ?? true) && isEnabled(env)
+  let enabled = configuredEnabled
   const machine = machineName(env)
+  /** The last frame the relay acknowledged, so `/signal:status` can say how far the bridge got. */
+  let lastAck: string | undefined
+  /** Why the relay refused this session for good, if it did. */
+  let revoked: RevokedReason | undefined
+  /** Why the bridge is not mirroring, at the moment a status report is asked for. */
+  let offReason: string | undefined
 
   let instanceId = ""
   let sessionId = ""
@@ -187,6 +203,7 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
     get connected() {
       return connected
     },
+    status: () => statusReport(),
     stop(reason = "shutdown") {
       if (closed) return
       closed = true
@@ -214,17 +231,102 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
     },
   }
 
-  if (!enabled) {
-    record(logger, env, { configured: false, reason: "PISIG_ENABLED=false" })
-    return controller
+  /**
+   * The report `/signal:status` prints. It answers without a socket, a relay or
+   * a Slack call, because the moment an operator needs it is the moment the
+   * bridge is not working.
+   */
+  const statusReport = (): string => {
+    const lines = [`pi-slack-signal ${EXTENSION_VERSION}`]
+    if (configState.kind === "unconfigured") {
+      lines.push(`configured: no (unconfigured: ${configState.reason})`)
+    } else {
+      lines.push(`configured: yes (from ${configState.source}, ${configState.file})`)
+      lines.push(`relay: ${redactUrl(socketUrl(configState.config.url))} (token ${REDACTED})`)
+    }
+    lines.push(`machine: ${machine}`)
+    lines.push(`instance: ${instanceId || "(no session yet)"}`)
+    lines.push(`session: ${sessionId || "(no session yet)"}`)
+    const state = revoked
+      ? `revoked (${revoked}): mirroring is off for this session`
+      : configState.kind === "unconfigured"
+        ? "not configured"
+        : !enabled
+          ? `off (${offReason ?? "disabled"}); /signal:on restores it for this session`
+          : connected
+            ? "connected"
+            : "stale (not connected)"
+    lines.push(`state: ${state}`)
+    lines.push(`last frame acknowledged: ${lastAck ?? "(none)"}`)
+    return lines.join("\n")
   }
+
+  const notifyStatus = (ctx: { ui?: { notify?: (message: string, type?: "info" | "warning" | "error") => void } }): void => {
+    ctx.ui?.notify?.(statusReport(), "info")
+  }
+
+  // The operator surface is registered before any configuration is consulted:
+  // `/signal:status` is what an operator runs when nothing works, and an
+  // installed-but-unconfigured package still has to be able to say why.
+  pi.registerCommand("signal:status", {
+    description: "Report whether PiSlackSignal is configured, connected and what it last heard",
+    handler: async (_args, ctx) => notifyStatus(ctx),
+  })
+  pi.registerCommand("signal:off", {
+    description: "Stop mirroring to Slack for this session only",
+    handler: async (_args, ctx) => {
+      enabled = false
+      offReason = "off for this session (/signal:off)"
+      if (connected && instanceId) {
+        // The relay learns from this frame that nothing of this instance is
+        // answerable any more, rather than waiting out the heartbeat window.
+        send({ v: FRAME_VERSION, type: "session.end", instanceId, sessionId, reason: "signal:off", endedAt: now() })
+      }
+      clearPendingTimers()
+      notices.clear()
+      socket?.close(1000, "signal:off")
+      socket = undefined
+      connected = false
+      if (configState.kind === "configured") {
+        writeBridgeState(logger, env, { configured: true, reason: offReason, instanceId, sessionId })
+      }
+      logger.info("signal.off", { instanceId, sessionId, reason: offReason })
+      ctx.ui?.notify?.("PiSlackSignal: mirroring off for this session. /signal:on restores it.", "info")
+    },
+  })
+  pi.registerCommand("signal:on", {
+    description: "Restore mirroring to Slack for this session",
+    handler: async (_args, ctx) => {
+      if (configState.kind === "unconfigured") {
+        ctx.ui?.notify?.(`PiSlackSignal: not configured. ${configState.reason}`, "warning")
+        return
+      }
+      if (revoked) {
+        ctx.ui?.notify?.(
+          `PiSlackSignal: the relay revoked this token (${revoked}). Fix PISIG_TOKEN and start a new session.`,
+          "warning",
+        )
+        return
+      }
+      enabled = true
+      offReason = undefined
+      logger.info("signal.on", { instanceId, sessionId })
+      ctx.ui?.notify?.("PiSlackSignal: mirroring on for this session.", "info")
+      connect(current ?? undefined)
+    },
+  })
 
   if (configState.kind === "unconfigured") {
     // Silent by design: no connection, no frame, no Slack call. The reason is
-    // still written down, because a later status command has to say why.
-    record(logger, env, { configured: false, reason: configState.reason })
+    // still written down, because `/signal:status` has to say why.
+    writeBridgeState(logger, env, { configured: false, reason: configState.reason })
     logger.info("signal.disabled", { reason: configState.reason })
     return controller
+  }
+
+  if (!configuredEnabled) {
+    offReason = "PISIG_ENABLED=false"
+    writeBridgeState(logger, env, { configured: false, reason: "PISIG_ENABLED=false" })
   }
 
   const config = configState.config
@@ -316,8 +418,11 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
     }
   }
 
-  const connect = (facts: SessionFacts): void => {
-    if (closed || socket) return
+  const connect = (facts: SessionFacts | undefined): void => {
+    if (closed || socket || !facts) return
+    // The switch can be off before the first dial: `/signal:off` on a session
+    // that never connected must not leave a socket behind.
+    if (!enabled || revoked) return
     const { cwd } = facts
 
     const hello: HelloFrame = {
@@ -343,6 +448,7 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
     socket.addEventListener("message", (event) => {
       const frame = decodeRelayFrame(typeof event.data === "string" ? event.data : "")
       if (!frame) return
+      lastAck = frame.type
       if (frame.type === "hello.ok") {
         connected = true
         const session: SessionFrame = {
@@ -356,7 +462,7 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
         }
         send(session)
         logger.info("connect.ok", { instanceId, sessionId, machine, heartbeatMs: frame.heartbeatMs })
-        record(logger, env, {
+        writeBridgeState(logger, env, {
           configured: true,
           instanceId,
           sessionId,
@@ -375,6 +481,22 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
       }
       if (frame.type === "reply") {
         handleReply(frame)
+        return
+      }
+      if (frame.type === "revoked") {
+        // The relay will not accept this token again, so this session stops
+        // mirroring for good: no reconnect, no post, and `/signal:status` says
+        // what happened and which token to replace.
+        revoked = frame.reason
+        connected = false
+        enabled = false
+        offReason = `revoked (${frame.reason})`
+        logger.warn("connection.revoked", { instanceId, sessionId, reason: frame.reason })
+        if (configState.kind === "configured") {
+          writeBridgeState(logger, env, { configured: false, reason: offReason, instanceId, sessionId })
+        }
+        socket?.close(1000, "revoked")
+        socket = undefined
         return
       }
       if (frame.type === "ask.answer") {
@@ -402,13 +524,26 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
       connected = false
       logger.info("connect.closed", { instanceId, sessionId, code: event.code })
       socket = undefined
-      if (!closed) scheduleReconnect(facts)
+      if (event.code === CLOSE_UNAUTHORIZED || event.code === CLOSE_PROTOCOL) {
+        // The relay refused this session for a reason retrying cannot fix: a
+        // token it does not accept, or a frame shape it does not speak.
+        // Reconnecting once a second forever would only hide the fault.
+        if (!revoked) revoked = "unauthorized"
+        enabled = false
+        offReason = `revoked (${revoked})`
+        if (configState.kind === "configured") {
+          writeBridgeState(logger, env, { configured: false, reason: offReason, instanceId, sessionId })
+        }
+        logger.warn("connection.refused", { instanceId, sessionId, code: event.code, reason: revoked })
+        return
+      }
+      if (!closed && enabled && !revoked) scheduleReconnect(facts)
     })
   }
 
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined
   const scheduleReconnect = (facts: SessionFacts): void => {
-    if (closed || reconnectTimer) return
+    if (closed || reconnectTimer || !enabled || revoked) return
     reconnectTimer = setTimeout(() => {
       reconnectTimer = undefined
       if (!closed) connect(facts)
@@ -430,6 +565,10 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
       sessionId = ctx.sessionManager.getSessionId()
       current = { cwd: ctx.cwd, name: pi.getSessionName?.() ?? null }
     }
+    if (!enabled) {
+      logger.info("signal.off", { instanceId, sessionId, reason: offReason ?? "disabled" })
+      return
+    }
     connect(current)
   })
 
@@ -445,7 +584,7 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
 
   pi.on("agent_settled", async (event, ctx) => {
     running = false
-    if (ctx.mode !== "tui" || !connected || !current) return
+    if (ctx.mode !== "tui" || !enabled || !connected || !current) return
     const notice = settledNotice(ctx, event.aborted)
     const frame: SettledFrame = {
       v: FRAME_VERSION,
@@ -494,7 +633,7 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
       entry.timer = setTimeout(() => {
         entry.timer = undefined
         if (closed || !pendingAsks.has(parsed.toolCallId)) return
-        if (!connected || !current) return
+        if (!enabled || !connected || !current) return
         entry.posted = true
         entry.sent = withPreviews(entry.questions, entry.toolCallId, previews)
         const frame: AskOpenFrame = {
@@ -770,7 +909,11 @@ export function cut(text: string, limit: number): { text: string; truncated: boo
   return { text: boundary > 0 ? slice.slice(0, boundary) : slice, truncated: true }
 }
 
-function record(logger: Logger, env: Environment, state: Omit<Parameters<typeof writeState>[0], "updatedAt">): void {
+function writeBridgeState(
+  logger: Logger,
+  env: Environment,
+  state: Omit<Parameters<typeof writeState>[0], "updatedAt">,
+): void {
   writeState({ ...state, updatedAt: new Date().toISOString() }, env)
 }
 
