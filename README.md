@@ -92,8 +92,11 @@ docker run --rm -p 7777:7777 \
   ghcr.io/2017fighting/pi-slack-signal:0.1.0
 ```
 
-`.github/workflows/image.yml` publishes it to `ghcr.io/2017fighting/pi-slack-signal`
-when a **version tag** is pushed, as one manifest for `linux/amd64` and `linux/arm64`:
+[`docs/ci/publish-image.workflow.yml`](docs/ci/publish-image.workflow.yml) publishes it to
+`ghcr.io/2017fighting/pi-slack-signal` when a **version tag** is pushed, as one manifest for
+`linux/amd64` and `linux/arm64`. It is the workflow a repository admin installs once as
+`.github/workflows/image.yml` — see [publishing the image](docs/ci/README.md) for why it is
+not already there and the one command that puts it there:
 
 | Tag | Use |
 | --- | --- |
@@ -144,8 +147,8 @@ gesture: Slack has no way to hand the agent a run without an answer.
 
 - [`docs/`](docs/) — configuring pi, the Slack app, running the relay and the image, and the
   runbook
-- [`Dockerfile`](Dockerfile) and [`.github/workflows/image.yml`](.github/workflows/image.yml)
-  — the image and what publishes it
+- [`Dockerfile`](Dockerfile) and [`docs/ci/`](docs/ci/) — the image and the workflow that
+  publishes it
 - [`packages/relay`](packages/relay) — the relay; [`packages/extension`](packages/extension)
   — the pi side; `packages/protocol` and `packages/core` are shared
 - [`test/`](test/) — the suite, including

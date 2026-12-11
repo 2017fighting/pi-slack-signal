@@ -168,12 +168,16 @@ cannot both be accepted.
 
 ## The image
 
-The relay ships as a container image, and the image is the normal way to run it. It is
-built by [`.github/workflows/image.yml`](../.github/workflows/image.yml) from the
-[`Dockerfile`](../Dockerfile): one build stage compiles `packages/relay/src/main.ts` into a
-single binary from `bun.lock`, and a second copies that binary onto
+The relay ships as a container image, and the image is the normal way to run it. The
+[`Dockerfile`](../Dockerfile) builds it: one stage compiles `packages/relay/src/main.ts` into
+a single binary from `bun.lock`, and a second copies that binary onto
 `gcr.io/distroless/cc-debian12:nonroot`. There is no shell, no package manager and no Node
 or Bun runtime in the final image, so nothing has to be patched there at run time.
+
+The publishing workflow is [`docs/ci/publish-image.workflow.yml`](ci/publish-image.workflow.yml).
+It is a complete Actions workflow that a repository admin installs once as
+`.github/workflows/image.yml`; [publishing the image](ci/README.md) has the one command and
+the reason it is not already in `.github/workflows/`.
 
 **Which tag to pin.** A version tag is the only thing that publishes. Pushing `v0.1.0`
 publishes
