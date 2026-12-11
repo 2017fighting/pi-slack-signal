@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { FRAME_VERSION } from "../packages/protocol/src/index.ts"
-import { findButtons, startHarness, TEST_TOKEN, type AskPromptQuestion, type Harness } from "./harness.ts"
+import { findButtons, startHarness, TEST_TOKEN, waitUntil, type AskPromptQuestion, type Harness } from "./harness.ts"
 
 let harness: Harness | undefined
 
@@ -106,5 +106,94 @@ describe("an instance that goes silent", () => {
     await harness.clickAnswer(0)
     await harness.waitForEphemerals(1)
     expect(harness.slack.modals).toHaveLength(0)
+  })
+})
+
+describe("a reconnect inside the window", () => {
+  test("re-announces the open questionnaires and reuses the message, with no duplicate posted", async () => {
+    harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    harness.openQuestion({ toolCallId: "call-recon-1", questions: singleQuestion })
+    await harness.waitForPosts(1)
+    const post = harness.slack.posts[0]!
+
+    harness.dropConnections()
+    await waitUntil(
+      () => harness!.frames.filter((f) => f.frame.type === "hello").length === 2,
+      "the plugin to dial again",
+    )
+    await harness.waitForConnect()
+    await waitUntil(
+      () => harness!.frames.filter((f) => f.frame.type === "ask.open").length === 2,
+      "the questionnaire to be re-announced",
+    )
+    await Bun.sleep(60)
+
+    // Same toolCallId, same ts, still pending: one message, one button.
+    expect(harness.slack.posts).toHaveLength(1)
+    expect(harness.slack.updates).toHaveLength(0)
+    expect(await harness.store.getQuestion("call-recon-1")).toMatchObject({
+      toolCallId: "call-recon-1",
+      channel: post.channel,
+      ts: post.ts,
+      state: "pending",
+    })
+
+    // The re-announced questionnaire is the one that already exists: the post is
+    // skipped, and that dedupe hit is a structured line rather than a silence.
+    expect(harness.logLines.some((line) => line.event === "ask.post.skipped")).toBe(true)
+
+    await harness.clickAnswer(0)
+    expect(harness.slack.modals).toHaveLength(1)
+  })
+
+  test("returns a message expired by a stale sweep to pending on the same ts, with no second message", async () => {
+    harness = await startHarness({
+      env: { PISIG_DELAY_SECONDS: "0.02" },
+      relayHeartbeatMs: 5_000,
+      sweepMs: 25,
+      staleAfterMs: 100,
+    })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    harness.openQuestion({ toolCallId: "call-recon-2", questions: singleQuestion })
+    await harness.waitForPosts(1)
+    const post = harness.slack.posts[0]!
+
+    // The instance is swept as gone: the message is expired, the button gone.
+    await harness.waitForUpdates(1)
+    expect(harness.updateTexts()[0]).toContain("Session ended")
+    expect((await harness.store.getQuestion("call-recon-2"))?.state).toBe("expired")
+
+    // pi is fine after all and dials again inside the heartbeat window.
+    harness.dropConnections()
+    await waitUntil(
+      () => harness!.frames.filter((f) => f.frame.type === "hello").length === 2,
+      "the plugin to dial again",
+    )
+    await waitUntil(
+      () => harness!.frames.filter((f) => f.frame.type === "ask.open").length === 2,
+      "the questionnaire to be re-announced",
+    )
+    await harness.waitForUpdates(2)
+
+    // The same message is restored to pending, button and all, and nothing new was posted.
+    expect(harness.slack.posts).toHaveLength(1)
+    const restore = harness.slack.updates[1]!
+    expect(restore.channel).toBe(post.channel)
+    expect(restore.ts).toBe(post.ts)
+    expect(findButtons(restore.blocks)).toHaveLength(1)
+    expect(harness.updateTexts()[1]).toContain("Which database driver should we use?")
+    expect(await harness.store.getQuestion("call-recon-2")).toMatchObject({
+      toolCallId: "call-recon-2",
+      ts: post.ts,
+      state: "pending",
+    })
+
+    const reopen = harness.logLines.find((line) => line.event === "ask.reopen")
+    expect(reopen).toMatchObject({ toolCallId: "call-recon-2", channel: post.channel, messageTs: post.ts })
   })
 })

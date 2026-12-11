@@ -47,6 +47,8 @@ interface PendingAsk {
   questions: AskQuestion[]
   openedAt: number
   posted: boolean
+  /** The questions as sent, previews included, so a re-announce repeats them verbatim. */
+  sent: AskQuestion[] | undefined
   timer: ReturnType<typeof setTimeout> | undefined
   resultTimer: ReturnType<typeof setTimeout> | undefined
 }
@@ -292,6 +294,28 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
     pi.sendUserMessage(frame.text, { expandPromptTemplates: false })
   }
 
+  const reopenOpenAsks = (): void => {
+    if (closed || !current) return
+    for (const entry of pendingAsks.values()) {
+      // Only a questionnaire the relay has already seen is re-announced: one
+      // still inside its delay has no message to restore.
+      if (!entry.posted || !entry.sent) continue
+      const frame: AskOpenFrame = {
+        v: FRAME_VERSION,
+        type: "ask.open",
+        instanceId,
+        sessionId,
+        machine,
+        cwd: current.cwd,
+        toolCallId: entry.toolCallId,
+        questions: entry.sent,
+        openedAt: entry.openedAt,
+      }
+      send(frame)
+      logger.info("ask.reopen", { instanceId, sessionId, toolCallId: entry.toolCallId })
+    }
+  }
+
   const connect = (facts: SessionFacts): void => {
     if (closed || socket) return
     const { cwd } = facts
@@ -338,6 +362,10 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
           sessionId,
           connectedAt: new Date(now()).toISOString(),
         })
+        // A dropped connection can outlive a question: every questionnaire the
+        // relay has already posted is announced again under the same tool call,
+        // so it reuses its message instead of posting a second one.
+        reopenOpenAsks()
         return
       }
       if (frame.type === "ping") {
@@ -459,6 +487,7 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
         questions: parsed.questions,
         openedAt: now(),
         posted: false,
+        sent: undefined,
         timer: undefined,
         resultTimer: undefined,
       }
@@ -467,6 +496,7 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
         if (closed || !pendingAsks.has(parsed.toolCallId)) return
         if (!connected || !current) return
         entry.posted = true
+        entry.sent = withPreviews(entry.questions, entry.toolCallId, previews)
         const frame: AskOpenFrame = {
           v: FRAME_VERSION,
           type: "ask.open",
@@ -475,7 +505,7 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
           machine,
           cwd: current.cwd,
           toolCallId: entry.toolCallId,
-          questions: withPreviews(entry.questions, entry.toolCallId, previews),
+          questions: entry.sent,
           openedAt: entry.openedAt,
         }
         send(frame)

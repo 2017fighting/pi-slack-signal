@@ -209,6 +209,36 @@ export function createRelay(options: RelayOptions): Relay {
   async function handleAskOpen(frame: AskOpenFrame): Promise<void> {
     const existing = await store.getQuestion(frame.toolCallId)
     if (existing) {
+      // A reconnect re-announces a questionnaire the relay already posted. The
+      // message is the one that exists: it returns to `pending` (a session that
+      // ended had expired it) and nothing is posted a second time.
+      if (existing.state === "expired") {
+        await store.putQuestion({ ...existing, state: "pending", updatedAt: now() })
+        await slack.updateMessage({
+          channel: existing.channel,
+          ts: existing.ts,
+          text: questionText({
+            machine: existing.machine,
+            shortSessionId: existing.sessionId.slice(0, 8),
+            questions: existing.questions,
+          }),
+          blocks: questionBlocks({
+            machine: existing.machine,
+            cwd: existing.cwd,
+            shortSessionId: existing.sessionId.slice(0, 8),
+            toolCallId: existing.toolCallId,
+            questions: existing.questions,
+          }),
+        })
+        log("ask.reopen", {
+          instanceId: existing.instanceId,
+          toolCallId: existing.toolCallId,
+          channel: existing.channel,
+          messageTs: existing.ts,
+          state: "pending",
+        })
+        return
+      }
       log("ask.post.skipped", { instanceId: frame.instanceId, toolCallId: frame.toolCallId, state: existing.state })
       return
     }
@@ -797,7 +827,8 @@ export function createRelay(options: RelayOptions): Relay {
           instanceId: current.instanceId,
           toolCallId: current.toolCallId,
           channel: current.channel,
-          ts: current.ts,
+          // Not `ts`: the logger owns that field for the line's own timestamp.
+          messageTs: current.ts,
           state: "expired",
           reason,
         })
