@@ -44,7 +44,6 @@ oauth_config:
       - im:write # conversations.open, to find the DM channel
       - im:history # read the thread reply that continues a run
       - im:read # Socket Mode delivers the DM message event
-      - users:read # resolve the allowlisted user id for logging
 settings:
   event_subscriptions:
     bot_events:
@@ -64,7 +63,6 @@ settings:
 | `im:write` | `conversations.open`, because no DM channel id exists in configuration |
 | `im:history` | the `message.im` event that carries a thread reply |
 | `im:read` | reading the DM the reply belongs to |
-| `users:read` | the allowlisted member id resolved to a name in a log line |
 
 No `channels:*`, no `files:*`, no `commands`, no `chat:write.customize`. The app has no slash
 command: `/signal:on`, `/signal:off` and `/signal:status` are **pi's own** commands, typed in
