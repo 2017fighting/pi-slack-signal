@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent"
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent"
 import {
   CLOSE_PROTOCOL,
   CLOSE_UNAUTHORIZED,
@@ -193,6 +193,40 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
     previews.clear()
   }
 
+  /**
+   * The report `/signal:status` prints, and the one place its shape is decided.
+   * It answers without a socket, a relay or a Slack call, because the moment an
+   * operator needs it is the moment the bridge is not working.
+   */
+  const statusReport = (): string => {
+    const lines = [`pi-slack-signal ${EXTENSION_VERSION}`]
+    if (configState.kind === "unconfigured") {
+      lines.push(`configured: no (unconfigured: ${configState.reason})`)
+    } else {
+      lines.push(`configured: yes (from ${configState.source}, ${configState.file})`)
+      lines.push(`relay: ${redactUrl(socketUrl(configState.config.url))} (token ${REDACTED})`)
+    }
+    lines.push(`machine: ${machine}`)
+    lines.push(`instance: ${instanceId || "(no session yet)"}`)
+    lines.push(`session: ${sessionId || "(no session yet)"}`)
+    const state = revoked
+      ? `revoked (${revoked}): mirroring is off for this session`
+      : configState.kind === "unconfigured"
+        ? "not configured"
+        : !enabled
+          ? `off (${offReason ?? "disabled"}); /signal:on restores it for this session`
+          : connected
+            ? "connected"
+            : "stale (not connected)"
+    lines.push(`state: ${state}`)
+    lines.push(`last frame acknowledged: ${lastAck ?? "(none)"}`)
+    return lines.join("\n")
+  }
+
+  const showStatus = (ctx: ExtensionCommandContext): void => {
+    ctx.ui.notify(statusReport(), "info")
+  }
+
   const controller: SignalController = {
     get instanceId() {
       return instanceId
@@ -231,46 +265,12 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
     },
   }
 
-  /**
-   * The report `/signal:status` prints. It answers without a socket, a relay or
-   * a Slack call, because the moment an operator needs it is the moment the
-   * bridge is not working.
-   */
-  const statusReport = (): string => {
-    const lines = [`pi-slack-signal ${EXTENSION_VERSION}`]
-    if (configState.kind === "unconfigured") {
-      lines.push(`configured: no (unconfigured: ${configState.reason})`)
-    } else {
-      lines.push(`configured: yes (from ${configState.source}, ${configState.file})`)
-      lines.push(`relay: ${redactUrl(socketUrl(configState.config.url))} (token ${REDACTED})`)
-    }
-    lines.push(`machine: ${machine}`)
-    lines.push(`instance: ${instanceId || "(no session yet)"}`)
-    lines.push(`session: ${sessionId || "(no session yet)"}`)
-    const state = revoked
-      ? `revoked (${revoked}): mirroring is off for this session`
-      : configState.kind === "unconfigured"
-        ? "not configured"
-        : !enabled
-          ? `off (${offReason ?? "disabled"}); /signal:on restores it for this session`
-          : connected
-            ? "connected"
-            : "stale (not connected)"
-    lines.push(`state: ${state}`)
-    lines.push(`last frame acknowledged: ${lastAck ?? "(none)"}`)
-    return lines.join("\n")
-  }
-
-  const notifyStatus = (ctx: { ui?: { notify?: (message: string, type?: "info" | "warning" | "error") => void } }): void => {
-    ctx.ui?.notify?.(statusReport(), "info")
-  }
-
   // The operator surface is registered before any configuration is consulted:
   // `/signal:status` is what an operator runs when nothing works, and an
   // installed-but-unconfigured package still has to be able to say why.
   pi.registerCommand("signal:status", {
     description: "Report whether PiSlackSignal is configured, connected and what it last heard",
-    handler: async (_args, ctx) => notifyStatus(ctx),
+    handler: async (_args, ctx) => showStatus(ctx),
   })
   pi.registerCommand("signal:off", {
     description: "Stop mirroring to Slack for this session only",
@@ -291,18 +291,18 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
         writeBridgeState(logger, env, { configured: true, reason: offReason, instanceId, sessionId })
       }
       logger.info("signal.off", { instanceId, sessionId, reason: offReason })
-      ctx.ui?.notify?.("PiSlackSignal: mirroring off for this session. /signal:on restores it.", "info")
+      ctx.ui.notify("PiSlackSignal: mirroring off for this session. /signal:on restores it.", "info")
     },
   })
   pi.registerCommand("signal:on", {
     description: "Restore mirroring to Slack for this session",
     handler: async (_args, ctx) => {
       if (configState.kind === "unconfigured") {
-        ctx.ui?.notify?.(`PiSlackSignal: not configured. ${configState.reason}`, "warning")
+        ctx.ui.notify(`PiSlackSignal: not configured. ${configState.reason}`, "warning")
         return
       }
       if (revoked) {
-        ctx.ui?.notify?.(
+        ctx.ui.notify(
           `PiSlackSignal: the relay revoked this token (${revoked}). Fix PISIG_TOKEN and start a new session.`,
           "warning",
         )
@@ -311,7 +311,7 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
       enabled = true
       offReason = undefined
       logger.info("signal.on", { instanceId, sessionId })
-      ctx.ui?.notify?.("PiSlackSignal: mirroring on for this session.", "info")
+      ctx.ui.notify("PiSlackSignal: mirroring on for this session.", "info")
       connect(current ?? undefined)
     },
   })
@@ -332,7 +332,12 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
   const config = configState.config
   const url = socketUrl(config.url)
 
-  const send = (frame: object): void => {
+  /**
+   * One frame on the live socket, or nothing. Declared as a function so the
+   * command handlers above can send without depending on where this file
+   * finishes initialising.
+   */
+  function send(frame: object): void {
     if (!socket || socket.readyState !== WebSocket.OPEN) return
     socket.send(JSON.stringify({ v: FRAME_VERSION, ...frame }))
   }
