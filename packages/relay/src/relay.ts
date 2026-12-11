@@ -773,7 +773,7 @@ export function createRelay(options: RelayOptions): Relay {
           toolCallId: record.toolCallId,
           channel: record.channel,
           messageTs: record.ts,
-          state: "already-answered",
+          state: "answered-terminal",
         })
       }
       await postEphemeral({
