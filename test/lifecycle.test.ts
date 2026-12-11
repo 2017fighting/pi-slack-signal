@@ -405,3 +405,50 @@ describe("two pi processes on one machine", () => {
     expect(harness.slack.modals.at(-1)!.view.private_metadata).toBe("call-proc-a")
   })
 })
+
+describe("the transitions this ticket owns, in the log", () => {
+  test("expire, retry and dedupe-hit each write one structured line and no line carries a token", async () => {
+    harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" }, retry: { attempts: 2, baseBackoffMs: 5, maxBackoffMs: 5 } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    // retry: a rate-limited post that then succeeds.
+    harness.slack.failNextPost({ times: 1, retryAfterMs: 5 })
+    await harness.settle({ text: "post after a limit" })
+    await harness.waitForPosts(1)
+
+    // dedupe-hit: the same Slack envelope delivered twice.
+    const post = harness.slack.posts[0]!
+    const reply = {
+      channel: post.channel,
+      ts: "17.000300",
+      threadTs: post.ts,
+      userId: "U0ALLOWLIST",
+      text: "twice",
+      eventId: "Ev-log-1",
+    }
+    await harness.relay.handleMessageEvent(reply)
+    await harness.relay.handleMessageEvent(reply)
+    await harness.waitForUpdates(1)
+
+    // expire: a pending question whose session ends.
+    harness.openQuestion({ toolCallId: "call-log-expire", questions: singleQuestion })
+    await harness.waitForPosts(2)
+    harness.endSession()
+    await harness.waitForUpdates(2)
+
+    const h = harness!
+    const byEvent = (event: string) => h.logLines.filter((line) => line.event === event)
+    expect(byEvent("slack.retry")).toHaveLength(1)
+    expect(byEvent("slack.dedupe")).toHaveLength(1)
+    expect(byEvent("ask.expire")).toHaveLength(1)
+
+    for (const line of [...h.logLines, ...h.extensionLog()]) {
+      expect(typeof line.ts).toBe("string")
+      expect(Number.isNaN(Date.parse(line.ts))).toBe(false)
+      expect(["debug", "info", "warn", "error"]).toContain(line.level)
+      expect(typeof line.event).toBe("string")
+    }
+    expect(JSON.stringify([...h.logLines, ...h.extensionLog()])).not.toContain(TEST_TOKEN)
+  })
+})

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { startHarness, TEST_TOKEN, type Harness } from "./harness.ts"
+import { startHarness, TEST_TOKEN, waitUntil, type Harness } from "./harness.ts"
 import { FRAME_VERSION } from "../packages/protocol/src/index.ts"
 
 let harness: Harness | undefined
@@ -9,8 +9,21 @@ afterEach(async () => {
   harness = undefined
 })
 
-/** The spec's contract table through this ticket: `session.end` arrives with ticket 06. */
-const PLUGIN_FRAMES = ["hello", "session", "ask.open", "ask.verdict", "ask.closed", "settled", "reply.ack", "pong"]
+/**
+ * The spec's contract table, complete: this ticket added `session.end` and
+ * nothing else, so this list is the whole of what may cross the wire.
+ */
+const PLUGIN_FRAMES = [
+  "hello",
+  "session",
+  "ask.open",
+  "ask.verdict",
+  "ask.closed",
+  "settled",
+  "reply.ack",
+  "session.end",
+  "pong",
+]
 const RELAY_FRAMES = ["hello.ok", "ask.answer", "reply", "ping"]
 
 describe("the wire", () => {
@@ -74,6 +87,13 @@ describe("the wire", () => {
     expect(seen.has("ask.answer")).toBe(true)
     expect(seen.has("ask.verdict")).toBe(true)
     expect(seen.has("ask.closed")).toBe(true)
+
+    // The ticket's one new frame, sent last and versioned like the rest.
+    harness.endSession()
+    await waitUntil(() => harness!.frames.some((f) => f.frame.type === "session.end"), "the session.end frame")
+    const end = harness.frames.find((f) => f.frame.type === "session.end")!.frame
+    expect(end).toMatchObject({ v: FRAME_VERSION, type: "session.end" })
+    expect(harness.frames.filter((f) => f.frame.type === "session.end")).toHaveLength(1)
     for (const { frame } of harness.frames) expect(frame.v).toBe(FRAME_VERSION)
   })
 
