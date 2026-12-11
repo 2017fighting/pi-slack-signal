@@ -94,10 +94,10 @@ Did the plugin send a frame, and did the relay try to post it?
 | `settled` | plugin | the run ended and its `settled` frame went out |
 | `ask.open` | plugin | a questionnaire passed its delay and was mirrored |
 | `ask.cancelled` | plugin | it closed in the terminal before the delay, so nothing was sent |
-| `post` | relay | the notice reached Slack; `ts` is the message |
-| `ask.post` | relay | the question reached Slack; `ts` is the message |
+| `post` | relay | the notice reached Slack; `messageTs` is the message |
+| `ask.post` | relay | the question reached Slack; `messageTs` is the message |
 | `post.skipped` / `ask.post.skipped` | relay | Slack was unreachable (`slack_unavailable`), or the message already exists (`state`) |
-| `ask.reopen` | relay | a reconnect restored an expired message on the same `ts` |
+| `ask.reopen` | relay | a reconnect restored an expired message on the same `messageTs` |
 | `slack.retry` | relay | rate-limited or transient; `waitMs` is the wait |
 | `slack.failed` | relay | the call gave up; `reason` says `rate_limited`, `transient` or `permanent` |
 
@@ -141,7 +141,8 @@ unknown thread), `reply.refused` with `reason` (`question_message`, `already_con
 
 Both processes write one JSON object per line. The plugin writes to
 `$PI_CODING_AGENT_DIR/pi-slack-signal.log` (or beside `PISIG_STATE_FILE`), the relay to
-stdout. Every line has `ts`, `level`, `event` and `source`, plus the fields named above. Each
+stdout. `ts` is always the line's own ISO time; a Slack message timestamp is `messageTs`,
+never `ts`. Every line has `ts`, `level`, `event` and `source`, plus the fields named above. Each
 process registers every token it knows with the logger as a secret, so a token is replaced
 with `[redacted]` wherever it would otherwise appear.
 
