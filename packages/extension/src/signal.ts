@@ -388,6 +388,9 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
       if (!data || typeof data !== "object") return
       const payload = data as { active?: unknown; toolCallId?: unknown }
       if (payload.active !== false || typeof payload.toolCallId !== "string") return
+      // A questionnaire that closed without ever being mirrored takes its
+      // cached previews with it: nothing will read them again.
+      previews.delete(payload.toolCallId)
       const entry = pendingAsks.get(payload.toolCallId)
       if (!entry) return
       if (entry.timer) {
