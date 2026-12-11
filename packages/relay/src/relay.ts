@@ -845,7 +845,11 @@ export function createRelay(options: RelayOptions): Relay {
     }
 
     if (frame.outcome === "unknown") {
-      await store.putQuestion({ ...base, state: "answered-terminal", updatedAt: now() })
+      // A degraded close carries no answers, so it cannot be `answered-terminal`:
+      // that state promises the answers are rendered into the message. The
+      // message stays a status-only "Closed in the terminal" and the record
+      // moves to `expired`, the spec's state for a question nothing accepts.
+      await store.putQuestion({ ...base, state: "expired", updatedAt: now() })
       await updateMessage({
         channel: record.channel,
         ts: record.ts,
@@ -866,7 +870,7 @@ export function createRelay(options: RelayOptions): Relay {
         toolCallId: record.toolCallId,
         channel: record.channel,
         messageTs: record.ts,
-        state: "answered-terminal",
+        state: "expired",
         degraded: true,
       })
       return

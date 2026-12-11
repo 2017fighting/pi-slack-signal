@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { FRAME_VERSION } from "../packages/protocol/src/index.ts"
+import { SESSION_ENDED_TEXT } from "../packages/relay/src/slack.ts"
 import { findButtons, startHarness, TEST_TOKEN, waitUntil, type AskPromptQuestion, type Harness } from "./harness.ts"
 
 let harness: Harness | undefined
@@ -219,6 +220,11 @@ describe("when tool_result never arrives", () => {
       outcome: "unknown",
     })
 
+    const stored = await harness.store.getQuestion("call-missing-res-1")
+    // `answered-terminal` promises rendered answers; a degraded close has none, so
+    // the record must land in the spec's no-answers state instead.
+    expect(stored?.state).toBe("expired")
+
     // A late tool_result after degradation must not emit a duplicate ask.closed or edit.
     handle.deliverResult({
       cancelled: false,
@@ -331,14 +337,16 @@ describe("stale clicks after a terminal state", () => {
 
     await Bun.sleep(40)
 
-    // Every stale click opened no modal, sent nothing to pi, and posted an ephemeral `already answered`.
+    // Every stale click opened no modal and sent nothing to pi. The settled
+    // states answer "already answered"; a degraded close is `expired`, so it
+    // answers with the session-ended note instead.
     expect(harness.slack.modals).toHaveLength(0)
     expect(harness.emittedAnswers).toHaveLength(0)
     expect(harness.frames.some((f) => f.frame.type === "ask.answer")).toBe(false)
     expect(harness.slack.ephemerals).toHaveLength(3)
-    for (const eph of harness.slack.ephemerals) {
-      expect(eph.text.toLowerCase()).toContain("already answered")
-    }
+    expect(harness.slack.ephemerals[0]!.text.toLowerCase()).toContain("already answered")
+    expect(harness.slack.ephemerals[1]!.text.toLowerCase()).toContain("already answered")
+    expect(harness.slack.ephemerals[2]!.text).toBe(SESSION_ENDED_TEXT)
   })
 })
 
