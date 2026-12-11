@@ -131,7 +131,7 @@ unknown thread), `reply.refused` with `reason` (`question_message`, `already_con
 
 | Symptom | Line to look at | Meaning |
 | --- | --- | --- |
-| message still looks pending after you answered in the terminal | `ask.closed` (plugin) then `ask.edit` (relay) | the plugin waits for `tool_result`; if it never arrives, `ask.closed` with `outcome: "unknown"` degrades the edit to a status-only one |
+| message still looks pending after you answered in the terminal | `ask.closed` (plugin) then `ask.edit` (relay) | the plugin waits for `tool_result`; if it never arrives, `ask.closed` with `outcome: "unknown"` degrades the edit to a status-only one and moves the record to `expired`, because `answered-terminal` promises answers the relay never got |
 | click does nothing | `ask.click.stale` / `ask.click.offline` | the state is no longer `pending`, or the instance is not live; the click gets an ephemeral note |
 | "already answered" after you answered in Slack | `ask.verdict` with `ok: false`, `code: "not_found"` | the terminal won the race; the message is edited to say so |
 | modal submit refused with a per-question error | no relay line at all | a question is unanswered; Slack re-opens the modal on the same view |
