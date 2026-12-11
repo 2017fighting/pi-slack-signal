@@ -35,6 +35,8 @@ import {
   questionText,
   terminalAnsweredBlocks,
   terminalAnsweredText,
+  terminalCancelledBlocks,
+  terminalCancelledText,
 } from "./slack.ts"
 import type { Presence, Store } from "./store.ts"
 
@@ -466,6 +468,33 @@ export function createRelay(options: RelayOptions): Relay {
     if (!record) return
 
     const shortSessionId = record.sessionId.slice(0, 8)
+    if (frame.outcome === "cancelled") {
+      await store.putQuestion({ ...record, state: "cancelled-terminal", updatedAt: now() })
+      await slack.updateMessage({
+        channel: record.channel,
+        ts: record.ts,
+        text: terminalCancelledText({
+          machine: record.machine,
+          shortSessionId,
+          questions: record.questions,
+        }),
+        blocks: terminalCancelledBlocks({
+          machine: record.machine,
+          cwd: record.cwd,
+          shortSessionId,
+          questions: record.questions,
+        }),
+      })
+      log("ask.edit", {
+        instanceId: record.instanceId,
+        toolCallId: record.toolCallId,
+        channel: record.channel,
+        ts: record.ts,
+        state: "cancelled-terminal",
+      })
+      return
+    }
+
     await store.putQuestion({ ...record, state: "answered-terminal", updatedAt: now() })
     await slack.updateMessage({
       channel: record.channel,

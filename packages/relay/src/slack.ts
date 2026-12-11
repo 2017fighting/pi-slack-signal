@@ -399,6 +399,42 @@ function formatTerminalAnswer(entry: AskClosedAnswer): string {
   return notes ? `${base} (${notes})` : base
 }
 
+/** Settled question DM blocks after pressing Esc in the terminal (no button). */
+export function terminalCancelledBlocks(input: {
+  machine: string
+  cwd: string
+  shortSessionId: string
+  questions: AskQuestion[]
+}): unknown[] {
+  const blocks: unknown[] = [
+    {
+      type: "section",
+      text: {
+        type: "mrkdwn",
+        text: `*Cancelled in the terminal* · \`${input.machine}\` · \`${input.cwd}\` · \`${input.shortSessionId}\``,
+      },
+    },
+  ]
+
+  for (const q of input.questions) {
+    blocks.push({
+      type: "section",
+      text: { type: "mrkdwn", text: clamp(`*${q.question}*`) },
+    })
+  }
+
+  return blocks
+}
+
+export function terminalCancelledText(input: {
+  machine: string
+  shortSessionId: string
+  questions: AskQuestion[]
+}): string {
+  const summary = input.questions.map((q) => q.question).join(" / ")
+  return `Cancelled in the terminal · ${input.machine} · ${input.shortSessionId}: ${summary}`
+}
+
 /** Settled question DM blocks after a `not_found` refusal (no button). */
 export function alreadyAnsweredBlocks(input: {
   machine: string

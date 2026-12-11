@@ -363,14 +363,14 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
       return
     }
     pendingAsks.delete(event.toolCallId)
-    const answers = readClosedAnswers(event.details)
+    const closedResult = readClosedResult(event.details)
     const frame: AskClosedFrame = {
       v: FRAME_VERSION,
       type: "ask.closed",
       instanceId,
       toolCallId: event.toolCallId,
-      outcome: "answered",
-      ...(answers ? { answers } : {}),
+      outcome: closedResult.outcome,
+      ...(closedResult.answers ? { answers: closedResult.answers } : {}),
       closedAt: now(),
     }
     send(frame)
@@ -427,10 +427,11 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
   return controller
 }
 
-function readClosedAnswers(details: unknown): AskClosedAnswer[] | undefined {
-  if (!details || typeof details !== "object") return undefined
-  const record = details as { answers?: unknown }
-  if (!Array.isArray(record.answers)) return undefined
+function readClosedResult(details: unknown): { outcome: AskClosedFrame["outcome"]; answers?: AskClosedAnswer[] } {
+  if (!details || typeof details !== "object") return { outcome: "unknown" }
+  const record = details as { cancelled?: unknown; answers?: unknown }
+  if (record.cancelled === true) return { outcome: "cancelled" }
+  if (!Array.isArray(record.answers)) return { outcome: "unknown" }
   const out: AskClosedAnswer[] = []
   for (const raw of record.answers) {
     if (!raw || typeof raw !== "object") continue
@@ -451,7 +452,7 @@ function readClosedAnswers(details: unknown): AskClosedAnswer[] | undefined {
       ...(notes !== undefined ? { notes } : {}),
     })
   }
-  return out
+  return { outcome: "answered", answers: out }
 }
 
 function readPromptPayload(data: unknown): { toolCallId: string; questions: AskQuestion[] } | undefined {
