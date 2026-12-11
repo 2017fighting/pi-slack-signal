@@ -40,6 +40,7 @@ if (import.meta.main) {
     allowedUserId: env.allowedUserId,
     logger,
     onInteraction: (interaction, ack) => relay?.handleInteraction(interaction, ack),
+    onMessage: (event) => relay?.handleMessageEvent(event),
   })
   await slack.start()
 

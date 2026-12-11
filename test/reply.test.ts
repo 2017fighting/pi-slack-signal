@@ -181,7 +181,7 @@ describe("the reply frames on the wire", () => {
 
     const ack = harness.frames.find((f) => f.frame.type === "reply.ack")?.frame as unknown as Record<string, unknown>
     // The plugin was reached and refused, so the DM was not optimistically edited.
-    expect(ack).toMatchObject({ v: 1, ok: false, code: "busy" })
+    expect(ack).toMatchObject({ v: 1, ok: false, code: "expired" })
     expect(harness.slack.updates).toHaveLength(0)
     const notice = await harness.store.getNotice(ack.noticeId as string)
     expect(notice?.state).toBe("settled")

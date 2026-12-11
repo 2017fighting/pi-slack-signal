@@ -14,26 +14,35 @@ import {
   type PingFrame,
   type PluginFrame,
   type RelayFrame,
+  type ReplyAckFrame,
+  type ReplyFrame,
   type SettledFrame,
   type SessionFrame,
   decodePluginFrame,
 } from "@pi-slack-signal/protocol"
-import type { SlackAck, SlackInteraction, SlackSurface } from "./slack.ts"
+import type { SlackAck, SlackInteraction, SlackMessageEvent, SlackSurface } from "./slack.ts"
 import {
   ANSWER_ACTION_ID,
   ANSWER_MODAL_CALLBACK_ID,
+  REPLY_ALREADY_CONTINUED_TEXT,
+  REPLY_EXPIRED_TEXT,
+  REPLY_GONE_TEXT,
+  REPLY_UNDER_QUESTION_TEXT,
   alreadyAnsweredBlocks,
   alreadyAnsweredText,
   answeredQuestionBlocks,
   answeredQuestionText,
+  continuedNoticeBlocks,
+  continuedNoticeText,
   extractModalAnswers,
+  firstLine,
   noticeBlocks,
   noticeText,
   questionBlocks,
   questionModal,
   questionText,
 } from "./slack.ts"
-import type { Presence, Store } from "./store.ts"
+import type { NoticeRecord, Presence, Store } from "./store.ts"
 
 export const SERVER_VERSION = "0.1.0"
 
@@ -67,6 +76,8 @@ export interface Relay {
   dropConnections(): void
   /** Handle a Slack interactive event (`block_actions`, `view_submission`, `view_closed`). */
   handleInteraction(interaction: SlackInteraction, ack: SlackAck): Promise<void>
+  /** Handle an inbound DM message event; anything but a thread reply is ignored. */
+  handleMessageEvent(event: SlackMessageEvent): Promise<void>
 }
 
 interface SocketData {
@@ -83,6 +94,15 @@ export function createRelay(options: RelayOptions): Relay {
   const now = options.now ?? Date.now
   const sockets = new Map<string, ServerWebSocket<SocketData>>()
   const pendingSubmissions = new Map<string, { toolCallId: string; userId: string; answers: AskAnswerEntry[] }>()
+  const pendingReplies = new Map<
+    string,
+    { notice: NoticeRecord; replyTs: string; userId: string; text: string }
+  >()
+  /** What each posted notice rendered, so its Continued and expired edits keep the body. */
+  const pendingNotices = new Map<
+    string,
+    { machine: string; cwd: string; text: string; truncated: boolean }
+  >()
   const store = options.store
   const slack = options.slack
 
@@ -230,6 +250,26 @@ export function createRelay(options: RelayOptions): Relay {
         truncated: frame.truncated,
       }),
     })
+
+    // The notice is the reply's only handle: the thread is keyed by this ts, so
+    // the mapping is written before Slack can deliver a reply to it.
+    await store.putNotice({
+      noticeId: frame.noticeId,
+      instanceId: frame.instanceId,
+      sessionId: frame.sessionId,
+      channel: posted.channel,
+      ts: posted.ts,
+      status: frame.status,
+      state: "settled",
+      settledAt: frame.settledAt,
+      updatedAt: now(),
+    })
+    pendingNotices.set(frame.noticeId, {
+      machine: frame.machine,
+      cwd: frame.cwd,
+      text: frame.text,
+      truncated: frame.truncated,
+    })
     log("post", {
       instanceId: frame.instanceId,
       noticeId: frame.noticeId,
@@ -238,6 +278,147 @@ export function createRelay(options: RelayOptions): Relay {
       status: frame.status,
       truncated: frame.truncated,
     })
+  }
+
+  /**
+   * One thread reply, from the allowlisted user, under something in the DM.
+   * A question's message refuses it (the modal is the only answer path); a
+   * notice forwards it and lets the plugin's ack decide the message's state.
+   */
+  async function handleMessageEvent(event: SlackMessageEvent): Promise<void> {
+    if (event.userId !== options.allowedUserId) {
+      log("reply.ignored", { user: event.userId, ts: event.ts, reason: "not_allowed" }, "warn")
+      return
+    }
+    if (!event.threadTs || event.threadTs === event.ts) {
+      // A loose DM is not a reply: there is nothing for it to continue.
+      log("reply.ignored", { ts: event.ts, reason: "not_a_thread_reply" })
+      return
+    }
+
+    const text = event.text.trim()
+    if (text.length === 0) {
+      log("reply.ignored", { ts: event.ts, reason: "empty" })
+      return
+    }
+
+    const owner = await store.getThreadOwner(event.channel, event.threadTs)
+    if (!owner) {
+      log("reply.ignored", { ts: event.ts, reason: "unknown_thread" }, "warn")
+      return
+    }
+
+    if (owner.kind === "question") {
+      log("reply.refused", { toolCallId: owner.toolCallId, ts: event.ts, reason: "question_message" })
+      await slack.postEphemeral({
+        channel: event.channel,
+        user: event.userId,
+        text: REPLY_UNDER_QUESTION_TEXT,
+      })
+      return
+    }
+
+    const notice = await store.getNotice(owner.noticeId)
+    if (!notice) {
+      log("reply.refused", { noticeId: owner.noticeId, ts: event.ts, reason: "notice_missing" }, "warn")
+      await slack.postEphemeral({ channel: event.channel, user: event.userId, text: REPLY_GONE_TEXT })
+      return
+    }
+
+    const socket = sockets.get(notice.instanceId)
+    const live = (await store.getPresence(notice.instanceId)) !== undefined && socket !== undefined
+    if (!live) {
+      log("reply.refused", { noticeId: notice.noticeId, instanceId: notice.instanceId, reason: "gone" })
+      await slack.postEphemeral({ channel: event.channel, user: event.userId, text: REPLY_GONE_TEXT })
+      return
+    }
+
+    if (notice.state !== "settled") {
+      log("reply.refused", { noticeId: notice.noticeId, instanceId: notice.instanceId, reason: "already_continued" })
+      await slack.postEphemeral({ channel: event.channel, user: event.userId, text: REPLY_ALREADY_CONTINUED_TEXT })
+      return
+    }
+
+    // The plugin is the gate: it holds the run's own state, so it decides
+    // whether the notice is still the one-shot it looks like.
+    const replyId = randomUUID()
+    pendingReplies.set(replyId, { notice, replyTs: event.ts, userId: event.userId, text })
+    const frame: ReplyFrame = {
+      v: FRAME_VERSION,
+      type: "reply",
+      instanceId: notice.instanceId,
+      noticeId: notice.noticeId,
+      sessionId: notice.sessionId,
+      replyId,
+      replyTs: event.ts,
+      text,
+    }
+    send(socket, frame)
+    log("reply.forwarded", { instanceId: notice.instanceId, noticeId: notice.noticeId, replyId, replyTs: event.ts })
+  }
+
+  async function handleReplyAck(frame: ReplyAckFrame): Promise<void> {
+    const pending = pendingReplies.get(frame.replyId)
+    pendingReplies.delete(frame.replyId)
+    const notice = pending?.notice ?? (await store.getNotice(frame.noticeId))
+
+    if (!frame.ok) {
+      const channel = notice?.channel ?? (await ensureDmChannel())
+      log("reply.refused", {
+        instanceId: frame.instanceId,
+        noticeId: frame.noticeId,
+        replyId: frame.replyId,
+        reason: frame.code ?? "refused",
+      })
+      await slack.postEphemeral({
+        channel,
+        user: pending?.userId ?? options.allowedUserId,
+        // The plugin refused the frame itself: a run started, or the session
+        // no longer holds this notice.
+        text: frame.code === "not_found" ? REPLY_GONE_TEXT : REPLY_EXPIRED_TEXT,
+      })
+      return
+    }
+
+    if (!notice) return
+
+    // Accepted by the plugin, so now — and only now — the message moves.
+    const consumed = await store.consumeNotice(notice.noticeId, firstLine(pending?.text ?? ""), now())
+    if (!consumed) {
+      log("reply.refused", { noticeId: notice.noticeId, replyId: frame.replyId, reason: "already_continued" })
+      return
+    }
+
+    const render = pendingNotices.get(notice.noticeId)
+    const shortSessionId = notice.sessionId.slice(0, 8)
+    await slack.updateMessage({
+      channel: notice.channel,
+      ts: notice.ts,
+      text: continuedNoticeText({
+        status: notice.status,
+        machine: render?.machine ?? "",
+        shortSessionId,
+        reply: pending?.text ?? "",
+      }),
+      blocks: continuedNoticeBlocks({
+        status: notice.status,
+        machine: render?.machine ?? "",
+        cwd: render?.cwd ?? "",
+        shortSessionId,
+        reply: pending?.text ?? "",
+        text: render?.text ?? "",
+        truncated: render?.truncated ?? false,
+      }),
+    })
+    log("reply.accepted", {
+      instanceId: notice.instanceId,
+      noticeId: notice.noticeId,
+      replyId: frame.replyId,
+      channel: notice.channel,
+      ts: notice.ts,
+      replyTs: pending?.replyTs,
+    })
+    pendingNotices.delete(notice.noticeId)
   }
 
   async function handleInteraction(interaction: SlackInteraction, ack: SlackAck): Promise<void> {
@@ -513,6 +694,9 @@ export function createRelay(options: RelayOptions): Relay {
       case "settled":
         await handleSettled(frame)
         return
+      case "reply.ack":
+        await handleReplyAck(frame)
+        return
       case "pong":
         if (socket.data.instanceId) await store.touchPresence(socket.data.instanceId, now())
         return
@@ -561,6 +745,7 @@ export function createRelay(options: RelayOptions): Relay {
       for (const socket of [...sockets.values()]) socket.close(1006, "dropped")
     },
     handleInteraction,
+    handleMessageEvent,
     async close() {
       clearInterval(heartbeat)
       clearInterval(sweep)
