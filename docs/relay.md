@@ -6,20 +6,37 @@ over Socket Mode.
 
 ## Environment
 
+Five variables are required, and the image is built to need no sixth. One that is absent
+stops the process with `<NAME> is required` on stderr, before it starts a relay or logs a
+line, so a deployment that sees that message knows exactly which secret to add.
+
 | Variable | Required | Meaning |
 | --- | --- | --- |
-| `PISIG_TOKEN` | yes | The token every plugin presents in its `hello` frame |
-| `PISIG_ALLOWED_USER` | yes | The one Slack user id allowed to act; also the DM's owner |
 | `SLACK_BOT_TOKEN` | yes | `xoxb-…`, used for `conversations.open`, `chat.postMessage`, `chat.update`, `views.open` and `chat.postEphemeral` |
 | `SLACK_APP_TOKEN` | yes | `xapp-…`, required by Socket Mode |
+| `SLACK_USER_ID` | yes | The one Slack user id allowed to act; also the DM's owner |
+| `PISIG_TOKEN` | yes | The token every plugin presents in its `hello` frame |
 | `VALKEY_URL` | yes | The shared Valkey |
-| `VALKEY_DB` | no | Defaults to `4`; 1–3 belong to other apps in this cluster |
 | `PORT` | no | Defaults to `7777` |
+| `VALKEY_DB` | no | Defaults to `4`; 1–3 belong to other apps in this cluster |
 | `PISIG_REVOKED_TOKENS` | no | Comma-separated tokens an operator rotated away; a plugin still presenting one is told `revoked` |
 
 ```sh
 bun run packages/relay/src/main.ts
 ```
+
+Startup order is part of the contract. The relay listens on `PORT` first, so `/healthz`
+answers even while Slack is unreachable, then dials Socket Mode:
+
+| Line | Means |
+| --- | --- |
+| `relay.listening` | the probe answers from here on |
+| `slack.socket_mode` with `connected: true` | Slack acknowledged the app token |
+| `slack.socket_mode_failed` with `reason` | Slack refused the app token, or was not reachable; `reason` is Slack's own code (`invalid_auth`) or the transport error |
+
+`slack.socket_mode_failed` never stops the process and never changes `/healthz`: the Slack
+and Valkey failures are reported by different lines, so a bad Slack token cannot be read as
+a bad `VALKEY_URL`.
 
 The plugin's socket is the relay's only inbound path. A bad token is refused with close code
 `4401` and logged as `auth.rejected`; a token an operator rotated away gets a `revoked` frame
@@ -148,3 +165,63 @@ cannot both be accepted.
 | `pisig:thread:<channel>:<ts>` | as its question or notice | which message a thread replies to |
 | `pisig:notice:<noticeId>` | 7 days | a reply the next day still finds its thread |
 | `pisig:dedupe:<eventId>` | 1 hour | Slack retries within minutes |
+
+## The image
+
+The relay ships as a container image, and the image is the normal way to run it. The
+[`Dockerfile`](../Dockerfile) builds it: one stage compiles `packages/relay/src/main.ts` into
+a single binary from `bun.lock`, and a second copies that binary onto
+`gcr.io/distroless/cc-debian12:nonroot`. There is no shell, no package manager and no Node
+or Bun runtime in the final image, so nothing has to be patched there at run time.
+
+The publishing workflow is [`docs/ci/publish-image.workflow.yml`](ci/publish-image.workflow.yml).
+It is a complete Actions workflow that a repository admin installs once as
+`.github/workflows/image.yml`; [publishing the image](ci/README.md) has the one command and
+the reason it is not already in `.github/workflows/`.
+
+**Which tag to pin.** A version tag is the only thing that publishes. Pushing `v0.1.0`
+publishes
+
+```
+ghcr.io/<owner>/pi-slack-signal:0.1.0     # pin this
+ghcr.io/<owner>/pi-slack-signal:latest    # for looking around, never for a deployment
+```
+
+both as one manifest for `linux/amd64` and `linux/arm64`, so one tag runs on a laptop and
+on the homelab node without a second build. A deployment pins the version tag it was
+released as (`0.1.0`), never `latest`: an operator can then say which build is running, and
+a rollback is one tag. The workflow needs no repository secret; it authenticates to `ghcr.io`
+with its own `GITHUB_TOKEN`.
+
+**How a container runs it.** Five variables in, two properties expected of the runtime:
+
+```sh
+docker run --rm \
+  -e SLACK_BOT_TOKEN -e SLACK_APP_TOKEN -e SLACK_USER_ID -e PISIG_TOKEN -e VALKEY_URL \
+  -p 7777:7777 \
+  ghcr.io/<owner>/pi-slack-signal:0.1.0
+```
+
+- `readOnlyRootFilesystem: true` works: the process writes no file. Its only state is in
+  Valkey under `pisig:`, so there is no volume, no PVC and no empty directory to mount.
+- It runs as uid/gid `65532` (`nonroot`), listens on `7777` on all interfaces, and answers
+  `GET /healthz` there. A Kubernetes probe uses that path for startup, readiness and
+  liveness; a store outage answers `503` so the pod is not restarted for the wrong reason.
+- Socket Mode is outbound, so the pod needs no inbound route from Slack. The one inbound
+  path is the plugin's WebSocket on `7777`, `/ext`.
+
+Building it yourself is the same two commands the workflow runs:
+
+```sh
+docker buildx build --platform linux/amd64,linux/arm64 -t pi-slack-signal .
+```
+
+The build is reproducible from the lockfile: `bun install --frozen-lockfile` in the build
+stage is what decides which dependencies are compiled in.
+
+**What is not claimed here.** This repository does not publish the image. The workflow
+publishes it when a version tag is pushed to a repository where Actions can write packages;
+nothing in this checkout has run a container, because the build host that produced this
+change has no container runtime. The start contract the image depends on *is* verified
+without one, by `test/image-contract.test.ts`, which builds the same binary with
+`scripts/build-relay.ts` and starts it with only those five variables.
