@@ -160,7 +160,8 @@ describe("the token", () => {
     await Bun.sleep(200)
 
     expect(harness.slack.posts).toHaveLength(0)
-    expect(harness.store.getPresence(harness.signal().instanceId)).resolves.toBeUndefined()
+    // A refused credential registers nothing: the probe counts no live instance.
+    expect((await harness.health()).body.instances).toBe(0)
     expect(JSON.stringify(harness.logLines)).toContain("auth.rejected")
     expect(JSON.stringify(harness.logLines)).not.toContain("wrong-token-value")
   })

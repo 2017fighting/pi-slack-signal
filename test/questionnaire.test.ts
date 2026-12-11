@@ -2,7 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import { SLACK_SECTION_LIMIT } from "../packages/relay/src/slack.ts"
-import { startHarness, type AskPromptQuestion, type Harness } from "./harness.ts"
+import { FRAME_VERSION } from "../packages/protocol/src/index.ts"
+import { startHarness, TEST_TOKEN, waitUntil, type AskPromptQuestion, type Harness } from "./harness.ts"
 
 let harness: Harness | undefined
 
@@ -429,9 +430,16 @@ describe("answering every question at once", () => {
     expect(ack.acked).toBe(true)
     expect(ack.response).toMatchObject({ response_action: "errors" })
     const errors = (ack.response as { errors: Record<string, string> }).errors
-    // One error, keyed to the unanswered question's own block.
-    expect(Object.keys(errors)).toHaveLength(1)
-    expect(Object.keys(errors)[0]).toContain("q_1")
+    // One error, keyed to the unanswered question's own modal block. The block id
+    // is whatever the modal gave it; the test reads it back rather than assuming it.
+    const view = harness.slack.modals[0]!.view as {
+      blocks: Array<{ block_id?: string; element?: { type?: string } }>
+    }
+    const controls = view.blocks.filter(
+      (b) => b.element?.type === "radio_buttons" || b.element?.type === "check_boxes",
+    )
+    expect(Object.keys(errors)).toEqual([controls[1]!.block_id!])
+    expect(Object.values(errors)[0]!.length).toBeGreaterThan(0)
 
     await Bun.sleep(60)
     expect(harness.emittedAnswers).toHaveLength(0)
@@ -503,45 +511,69 @@ describe("answering every question at once", () => {
 })
 
 describe("the wire", () => {
-  test("adds no frame type for the fuller questionnaire, and still reads a v1 ask.open", async () => {
+  test("adds no frame type for the fuller questionnaire", async () => {
     harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" } })
     harness.startSession("tui")
     await harness.waitForConnect()
     harness.openQuestion({ toolCallId: "call-wire-q-1", questions: fourQuestions })
     await harness.waitForPosts(1)
 
-    const { decodePluginFrame, FRAME_VERSION } = await import("../packages/protocol/src/index.ts")
-    // This ticket added no frame type, so the shape is at least the preview
-    // version; a later ticket that adds a type moves the contract on.
-    expect(FRAME_VERSION).toBeGreaterThanOrEqual(2)
-
     const seen = new Set(harness.frames.map((f) => f.frame.type))
     expect([...seen].sort()).toEqual(
       ["ask.open", "ask.verdict", "hello", "hello.ok", "pong", "session"].filter((type) => seen.has(type)).sort(),
     )
     for (const { frame } of harness.frames) expect(frame.v).toBe(FRAME_VERSION)
+  })
 
-    // A peer that still sends v1 — the same shape with the preview fields absent —
-    // is understood rather than refused.
-    const v1 = JSON.stringify({
+  test("still posts a v1 peer's questionnaire, with the preview fields absent", async () => {
+    harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    // A plugin built against the first frame version, dialling the same relay.
+    const peer = await harness.dialRaw()
+    peer.send({
+      v: 1,
+      type: "hello",
+      token: TEST_TOKEN,
+      instanceId: "old-instance",
+      sessionId: "old-session",
+      machine: "old-box",
+      cwd: "/old",
+    })
+    await waitUntil(
+      () => harness!.frames.some((f) => f.frame.type === "hello" && (f.frame as { instanceId?: string }).instanceId === "old-instance"),
+      "the v1 peer to register",
+    )
+    peer.send({
       v: 1,
       type: "ask.open",
-      instanceId: "i",
-      sessionId: "s",
-      machine: "m",
-      cwd: "/w",
-      toolCallId: "t",
+      instanceId: "old-instance",
+      sessionId: "old-session",
+      machine: "old-box",
+      cwd: "/old",
+      toolCallId: "old-call",
       openedAt: 1,
       questions: [
         {
           index: 0,
-          question: "Q?",
-          header: "H",
+          question: "Q from an older plugin?",
+          header: "Old",
           multiSelect: false,
           options: [{ index: 0, label: "A", description: "d", hasPreview: false }],
         },
       ],
     })
-    expect(decodePluginFrame(v1)?.type).toBe("ask.open")
+
+    await harness.waitForPosts(1)
+    const text = harness.postTexts()[0]!
+    expect(text).toContain("Q from an older plugin?")
+    expect(text).toContain("A")
+    expect(text).toContain("old-box")
+
+    // The relay kept the socket: no protocol close, so an older plugin is read
+    // rather than refused.
+    expect(harness.logLines.filter((l) => l.event === "frame.rejected")).toHaveLength(0)
+    peer.close()
   })
 })
