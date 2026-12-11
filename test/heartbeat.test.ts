@@ -86,3 +86,19 @@ describe("a dropped connection", () => {
     expect(harness.postTexts()[0]).toContain("after the drop")
   })
 })
+
+describe("an instance that stops answering", () => {
+  test("is removed from the store once it is silent past the window", async () => {
+    harness = await startHarness({ relayHeartbeatMs: 40, staleAfterMs: 120 })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+    const instanceId = harness.signal().instanceId
+    expect(await harness.store.getPresence(instanceId)).toBeDefined()
+
+    // The plugin stops answering, the way a killed process would.
+    harness.signal().stop()
+    await Bun.sleep(400)
+
+    expect(await harness.store.getPresence(instanceId)).toBeUndefined()
+  })
+})

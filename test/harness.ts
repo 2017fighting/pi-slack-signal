@@ -19,6 +19,8 @@ export interface HarnessOptions {
   sessionId?: string
   /** How often the relay pings, so a presence test need not wait 15 s. */
   relayHeartbeatMs?: number
+  /** How long the relay lets an instance stay silent before it is gone. */
+  staleAfterMs?: number
 }
 
 /**
@@ -75,6 +77,7 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
     store,
     slack,
     heartbeatMs: options.relayHeartbeatMs ?? 15_000,
+    staleAfterMs: options.staleAfterMs,
     onFrame: (direction, frame) => frames.push({ direction, frame }),
     logger: createLogger({
       source: "relay",

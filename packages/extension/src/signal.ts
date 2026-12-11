@@ -21,6 +21,12 @@ import {
   type Environment,
 } from "./config.ts"
 
+/** The facts a socket reports, captured once per session. */
+interface SessionFacts {
+  cwd: string
+  name: string | null
+}
+
 /** The one notice this ticket posts: the run's last assistant text, verbatim. */
 export interface SettledNotice {
   status: "completed" | "aborted"
@@ -62,6 +68,8 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
   let socket: WebSocket | undefined
   let closed = false
   let connected = false
+  /** The session's own facts, captured once: a reconnect reuses them. */
+  let current: SessionFacts | undefined
 
   const controller: SignalController = {
     get instanceId() {
@@ -102,11 +110,9 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
     socket.send(JSON.stringify({ v: FRAME_VERSION, ...frame }))
   }
 
-  const connect = (ctx: ExtensionContext): void => {
+  const connect = (facts: SessionFacts): void => {
     if (closed || socket) return
-    instanceId = `${machine}:${randomUUID()}`
-    sessionId = ctx.sessionManager.getSessionId()
-    const cwd = ctx.cwd
+    const { cwd } = facts
 
     const hello: HelloFrame = {
       v: FRAME_VERSION,
@@ -140,7 +146,7 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
           sessionId,
           machine,
           cwd,
-          name: pi.getSessionName?.() ?? null,
+          name: facts.name,
         }
         send(session)
         logger.info("connect.ok", { instanceId, sessionId, machine, heartbeatMs: frame.heartbeatMs })
@@ -166,17 +172,16 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
       connected = false
       logger.info("connect.closed", { instanceId, sessionId, code: event.code })
       socket = undefined
-      if (!closed) scheduleReconnect(ctx)
+      if (!closed) scheduleReconnect(facts)
     })
-
   }
 
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined
-  const scheduleReconnect = (ctx: ExtensionContext): void => {
+  const scheduleReconnect = (facts: SessionFacts): void => {
     if (closed || reconnectTimer) return
     reconnectTimer = setTimeout(() => {
       reconnectTimer = undefined
-      if (!closed) connect(ctx)
+      if (!closed) connect(facts)
     }, 1_000)
     reconnectTimer.unref?.()
   }
@@ -188,7 +193,14 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
       logger.info("signal.skipped", { mode: ctx.mode, reason: "not a tui session" })
       return
     }
-    connect(ctx)
+    // The identity belongs to the session, not to the socket: a new session
+    // gets a new instance, and a reconnect reuses this one.
+    if (!current) {
+      instanceId = `${machine}:${randomUUID()}`
+      sessionId = ctx.sessionManager.getSessionId()
+      current = { cwd: ctx.cwd, name: pi.getSessionName?.() ?? null }
+    }
+    connect(current)
   })
 
   pi.on("session_shutdown", () => {
@@ -196,7 +208,7 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
   })
 
   pi.on("agent_settled", async (event, ctx) => {
-    if (ctx.mode !== "tui" || !connected) return
+    if (ctx.mode !== "tui" || !connected || !current) return
     const notice = settledNotice(ctx, event.aborted)
     const frame: SettledFrame = {
       v: FRAME_VERSION,
@@ -205,7 +217,7 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
       noticeId: randomUUID(),
       sessionId,
       machine,
-      cwd: ctx.cwd,
+      cwd: current.cwd,
       status: notice.status,
       // Cut here, where PISIG_NOTICE_CHARS is configured, and say that it was
       // cut: the message builder renders the marker without re-deriving it.

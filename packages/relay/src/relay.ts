@@ -19,8 +19,9 @@ import type { Presence, Store } from "./store.ts"
 
 export const SERVER_VERSION = "0.1.0"
 
-/** How often the relay pings an instance, and how long it waits before treating it as gone. */
+/** How often the relay pings an instance, until a caller asks for another period. */
 export const HEARTBEAT_MS = 15_000
+/** How long a silent instance stays in the store before it is treated as gone. */
 export const HEARTBEAT_GRACE_MS = 45_000
 
 export interface RelayOptions {
@@ -230,6 +231,25 @@ export function createRelay(options: RelayOptions): Relay {
   }, options.heartbeatMs ?? HEARTBEAT_MS)
   heartbeat.unref?.()
 
+  // A socket that is open but silent is gone: bounding the presence record here
+  // means a half-open connection cannot keep an instance looking live.
+  const sweep = setInterval(() => {
+    const stale = now() - (options.heartbeatMs ?? HEARTBEAT_MS) * 3
+    void sweepStale(stale).catch(() => undefined)
+  }, options.heartbeatMs ?? HEARTBEAT_MS)
+  sweep.unref?.()
+
+  async function sweepStale(staleBefore: number): Promise<void> {
+    for (const instanceId of sockets.keys()) {
+      const presence = await store.getPresence(instanceId)
+      if (!presence || presence.heartbeatAt >= staleBefore) continue
+      log("presence.stale", { instanceId, heartbeatAt: presence.heartbeatAt }, "warn")
+      sockets.get(instanceId)?.close(4408, "stale")
+      sockets.delete(instanceId)
+      await store.removePresence(instanceId)
+    }
+  }
+
   const url = `ws://${options.hostname ?? "127.0.0.1"}:${server.port}/ext`
 
   return {
@@ -242,6 +262,7 @@ export function createRelay(options: RelayOptions): Relay {
     },
     async close() {
       clearInterval(heartbeat)
+      clearInterval(sweep)
       for (const socket of sockets.values()) socket.close(1001, "relay closing")
       sockets.clear()
       await server.stop(true)
