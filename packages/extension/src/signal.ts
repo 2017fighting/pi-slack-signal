@@ -203,7 +203,8 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
     if (configState.kind === "unconfigured") {
       lines.push(`configured: no (unconfigured: ${configState.reason})`)
     } else {
-      lines.push(`configured: yes (from ${configState.source}, ${configState.file})`)
+      lines.push(`configured: yes (from ${configState.source})`)
+      lines.push(`config file: ${configState.file}`)
       lines.push(`relay: ${redactUrl(socketUrl(configState.config.url))} (token ${REDACTED})`)
     }
     lines.push(`machine: ${machine}`)
