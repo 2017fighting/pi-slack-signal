@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { FRAME_VERSION } from "../packages/protocol/src/index.ts"
-import { findButtons, flatBlocks, startHarness, TEST_TOKEN, type AskPromptQuestion, type Harness } from "./harness.ts"
+import { findButtons, flatBlocks, startHarness, TEST_TOKEN, waitUntil, type AskPromptQuestion, type Harness } from "./harness.ts"
 
 let harness: Harness | undefined
 
@@ -447,7 +447,115 @@ describe("relay restart and store persistence", () => {
     expect(harness.slack.ephemerals[0]!.text.toLowerCase()).toContain("already answered")
     expect(harness.slack.modals).toHaveLength(1)
   })
+
+  test("edits the DM with the submitted answers when the relay restarts between the submission and the verdict", async () => {
+    harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    // The plugin here is a raw socket, so the verdict can be made to arrive
+    // after the restart by simply not sending it until then.
+    const peer = await harness.dialRaw()
+    peer.send(hello("raw-plugin-a"))
+    await waitUntil(() => relayConnected(harness!, "raw-plugin-a"), "the raw plugin to register")
+    peer.send({
+      v: FRAME_VERSION,
+      type: "ask.open",
+      instanceId: "raw-plugin-a",
+      sessionId: "raw-session-a",
+      machine: "raw-box",
+      cwd: "/raw",
+      toolCallId: "call-restart-submit-1",
+      openedAt: 1,
+      questions: [
+        {
+          index: 0,
+          question: "Which database driver should we use?",
+          header: "Driver",
+          multiSelect: false,
+          options: [
+            { index: 0, label: "Postgres.js", description: "Fast and small.", hasPreview: false },
+            { index: 1, label: "node-postgres", description: "Widely used.", hasPreview: false },
+          ],
+        },
+      ],
+    })
+    await harness.waitForPosts(1)
+    const post = harness.slack.posts[0]!
+
+    // Slack takes the answer; the relay forwards it and stores it, nothing more.
+    await harness.clickAnswer(0)
+    const ack = await harness.submitModal({ optionIndex: 1 })
+    expect(ack.acked).toBe(true)
+    const forwarded = await answerFrameFor(harness!, "call-restart-submit-1")
+
+    // A fresh relay, with empty in-process maps: only the store still knows the
+    // answers the verdict below is about to settle.
+    await harness.restartRelay()
+
+    const returning = await harness.dialRaw()
+    returning.send(hello("raw-plugin-a"))
+    returning.send({
+      v: FRAME_VERSION,
+      type: "ask.verdict",
+      instanceId: "raw-plugin-a",
+      toolCallId: "call-restart-submit-1",
+      requestId: forwarded.requestId as string,
+      ok: true,
+    })
+    await harness.waitForUpdates(1)
+
+    const update = harness.slack.updates[0]!
+    expect(update.channel).toBe(post.channel)
+    expect(update.ts).toBe(post.ts)
+    expect(findButtons(update.blocks)).toHaveLength(0)
+    expect(harness.updateTexts()[0]).toContain("Answered in Slack")
+    expect(harness.updateTexts()[0]).toContain("node-postgres")
+    expect(harness.updateTexts()[0]).not.toContain("(unanswered)")
+
+    peer.close()
+    returning.close()
+  })
 })
+
+/** A plugin's first frame on a fresh socket, naming the instance it is. */
+function hello(instanceId: string): Record<string, unknown> {
+  return {
+    v: FRAME_VERSION,
+    type: "hello",
+    token: TEST_TOKEN,
+    instanceId,
+    sessionId: `session-${instanceId}`,
+    machine: "raw-box",
+    cwd: "/raw",
+  }
+}
+
+function relayConnected(h: Harness, instanceId: string): boolean {
+  return h.frames.some(
+    (entry) => entry.frame.type === "hello" && (entry.frame as unknown as Record<string, unknown>).instanceId === instanceId,
+  )
+}
+
+/** The one `ask.answer` the relay forwarded for a tool call, whatever its request id. */
+async function answerFrameFor(h: Harness, toolCallId: string): Promise<Record<string, unknown>> {
+  await waitUntil(
+    () =>
+      h.frames.some(
+        (entry) =>
+          entry.direction === "out" &&
+          entry.frame.type === "ask.answer" &&
+          (entry.frame as unknown as Record<string, unknown>).toolCallId === toolCallId,
+      ),
+    `the answer for ${toolCallId}`,
+  )
+  return h.frames.find(
+    (entry) =>
+      entry.direction === "out" &&
+      entry.frame.type === "ask.answer" &&
+      (entry.frame as unknown as Record<string, unknown>).toolCallId === toolCallId,
+  )!.frame as unknown as Record<string, unknown>
+}
 
 describe("delay config and structured transition logs", () => {
   test("posts at once when the configured delay is zero", async () => {

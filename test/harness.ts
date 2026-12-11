@@ -1042,6 +1042,8 @@ export function findButtons(blocks: unknown): Array<{ action_id?: string; text?:
 const PRESENCE_TTL_MS = 90_000
 const RECORD_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const DEDUPE_TTL_MS = 60 * 60 * 1000
+/** The store's TTL for an answer in flight: a submission or a reply. */
+const PENDING_TTL_MS = 15 * 60 * 1000
 
 /**
  * Wraps the in-memory store with Valkey's sliding TTLs driven by a test clock,
@@ -1054,6 +1056,8 @@ function ttlStore(base: Store, now: () => number, failPing: boolean): Store {
   const noticeExpires = new Map<string, number>()
   const threadExpires = new Map<string, number>()
   const dedupeExpires = new Map<string, number>()
+  const submissionExpires = new Map<string, number>()
+  const pendingReplyExpires = new Map<string, number>()
 
   const alive = (map: Map<string, number>, key: string): boolean => {
     const expiresAt = map.get(key)
@@ -1112,6 +1116,32 @@ function ttlStore(base: Store, now: () => number, failPing: boolean): Store {
     async listQuestions() {
       const all = await base.listQuestions()
       return all.filter((entry) => alive(questionExpires, entry.toolCallId))
+    },
+    async putSubmission(submission) {
+      await base.putSubmission(submission)
+      submissionExpires.set(submission.requestId, now() + PENDING_TTL_MS)
+    },
+    async takeSubmission(requestId) {
+      if (!alive(submissionExpires, requestId)) return undefined
+      submissionExpires.delete(requestId)
+      return base.takeSubmission(requestId)
+    },
+    async putPendingReply(reply) {
+      await base.putPendingReply(reply)
+      pendingReplyExpires.set(reply.replyId, now() + PENDING_TTL_MS)
+    },
+    async getPendingReply(replyId) {
+      if (!alive(pendingReplyExpires, replyId)) return undefined
+      return base.getPendingReply(replyId)
+    },
+    async takePendingReply(replyId) {
+      if (!alive(pendingReplyExpires, replyId)) return undefined
+      pendingReplyExpires.delete(replyId)
+      return base.takePendingReply(replyId)
+    },
+    async listPendingReplies(instanceId) {
+      const all = await base.listPendingReplies(instanceId)
+      return all.filter((entry) => alive(pendingReplyExpires, entry.replyId))
     },
     async putNotice(notice) {
       await base.putNotice(notice)

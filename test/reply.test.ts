@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { createLogger, type LogLine } from "@pi-slack-signal/core"
 import { handleSocketModeEvent } from "../packages/relay/src/slack-live.ts"
-import { startHarness, TEST_TOKEN, TEST_USER, type AskPromptQuestion, type Harness } from "./harness.ts"
+import { startHarness, TEST_TOKEN, TEST_USER, waitUntil, type AskPromptQuestion, type Harness } from "./harness.ts"
 import { FRAME_VERSION } from "../packages/protocol/src/index.ts"
 
 let harness: Harness | undefined
@@ -153,6 +153,133 @@ describe("a reply in the settled notice's thread", () => {
     expect(harness.slack.modals).toHaveLength(1)
   })
 })
+
+describe("a relay restart between the reply and its ack", () => {
+  test("replays the stored reply on reconnect, then renders the ack's Continued edit instead of leaving the thread silent", async () => {
+    harness = await startHarness()
+    // The real extension only supplies the reconnect a restart waits on; the
+    // plugin under test is the raw socket below.
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    // A raw plugin posts the notice, so this test controls when the ack is sent
+    // and can make it arrive after the restart rather than before it.
+    const peer = await harness.dialRaw()
+    peer.send(hello("raw-plugin-b"))
+    await helloOk(harness, "raw-plugin-b", 1)
+    peer.send({
+      v: FRAME_VERSION,
+      type: "settled",
+      instanceId: "raw-plugin-b",
+      sessionId: "session-raw-plugin-b",
+      machine: "raw-box",
+      cwd: "/raw",
+      noticeId: "notice-restart-reply-1",
+      status: "completed",
+      text: "All tests pass.",
+      truncated: false,
+      settledAt: 1,
+    })
+    await harness.waitForPosts(1)
+    const post = harness.slack.posts[0]!
+
+    await harness.replyToMessage("now rebase it onto main")
+    const first = await replyFrameTo(harness, "raw-plugin-b", 1)
+
+    // A fresh relay with empty in-process maps: only the store still knows the
+    // reply is owed an ack.
+    await harness.restartRelay()
+
+    const returning = await harness.dialRaw()
+    returning.send(hello("raw-plugin-b"))
+    // The handshake completes before the next frame, as the plugin's socket does.
+    await helloOk(harness, "raw-plugin-b", 2)
+    returning.send({
+      v: FRAME_VERSION,
+      type: "session",
+      instanceId: "raw-plugin-b",
+      sessionId: "session-raw-plugin-b",
+      machine: "raw-box",
+      cwd: "/raw",
+      name: null,
+    })
+
+    // The restart must not cost the reply: it is re-sent with the same id.
+    const replayed = await replyFrameTo(harness, "raw-plugin-b", 2)
+    expect(replayed.replyId).toBe(first.replyId)
+    expect(replayed.text).toBe("now rebase it onto main")
+
+    returning.send({
+      v: FRAME_VERSION,
+      type: "reply.ack",
+      instanceId: "raw-plugin-b",
+      noticeId: "notice-restart-reply-1",
+      replyId: replayed.replyId as string,
+      ok: true,
+    })
+    await harness.waitForUpdates(1)
+
+    const update = harness.slack.updates[0]!
+    expect(update.channel).toBe(post.channel)
+    expect(update.ts).toBe(post.ts)
+    expect(harness.updateTexts()[0]).toContain("Continued")
+    expect(harness.updateTexts()[0]).toContain("now rebase it onto main")
+    expect(harness.slack.ephemerals).toHaveLength(0)
+
+    // The reply is settled, not owed: a second ack cannot move the DM again.
+    returning.send({
+      v: FRAME_VERSION,
+      type: "reply.ack",
+      instanceId: "raw-plugin-b",
+      noticeId: "notice-restart-reply-1",
+      replyId: first.replyId as string,
+      ok: true,
+    })
+    await Bun.sleep(60)
+    expect(harness.slack.updates).toHaveLength(1)
+
+    peer.close()
+    returning.close()
+  })
+})
+
+/** A plugin's first frame on a fresh socket, naming the instance it is. */
+function hello(instanceId: string): Record<string, unknown> {
+  return {
+    v: FRAME_VERSION,
+    type: "hello",
+    token: TEST_TOKEN,
+    instanceId,
+    sessionId: `session-${instanceId}`,
+    machine: "raw-box",
+    cwd: "/raw",
+  }
+}
+
+/** Wait for the relay's answer to the hello on the socket this instance dialled. */
+async function helloOk(h: Harness, instanceId: string, count: number): Promise<void> {
+  await waitUntil(
+    () =>
+      h.frames.filter(
+        (entry) =>
+          entry.direction === "out" &&
+          entry.frame.type === "hello.ok" &&
+          (entry.frame as unknown as Record<string, unknown>).instanceId === instanceId,
+      ).length >= count,
+    `hello.ok ${count} for ${instanceId}`,
+  )
+}
+
+/** The nth `reply` the relay sent to one instance, so a replay is the second. */
+async function replyFrameTo(h: Harness, instanceId: string, count: number): Promise<Record<string, unknown>> {
+  const sent = (): Array<Record<string, unknown>> =>
+    h.frames
+      .filter((entry) => entry.direction === "out" && entry.frame.type === "reply")
+      .map((entry) => entry.frame as unknown as Record<string, unknown>)
+      .filter((frame) => frame.instanceId === instanceId)
+  await waitUntil(() => sent().length >= count, `reply frame ${count} to ${instanceId}`)
+  return sent()[count - 1]!
+}
 
 describe("the reply frames on the wire", () => {
   test("only reply and reply.ack carry a reply, both versioned", async () => {
