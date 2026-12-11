@@ -43,9 +43,15 @@ export interface LiveSlackOptions {
   /** Required for Socket Mode: Slack's own app-level token, `xapp-…`. */
   appToken: string
   logger: Logger
-  /** The one Slack user allowed to act. Every other sender is ignored. */
+  /**
+   * The one Slack user allowed to act. An interaction from anyone else is
+   * refused here; a DM is left to the relay, which names it `reply.ignored`.
+   */
   allowedUserId: string
-  /** An inbound DM message for the allowlisted user, with its `eventId` for dedupe. */
+  /**
+   * An inbound DM message, whoever sent it, with its `eventId` for dedupe.
+   * Whether the sender may act is the relay's call, not this client's.
+   */
   onMessage?: (event: SlackMessageEvent) => Promise<void> | void
   /** An inbound Socket Mode interactive payload (`block_actions`, `view_submission`, `view_closed`). */
   onInteraction?: (interaction: SlackInteraction, ack: SlackAck) => Promise<void> | void
@@ -105,15 +111,11 @@ export async function handleSocketModeEvent(
   const eventId = typeof envelope.event_id === "string" ? envelope.event_id : undefined
   const payload = envelope.event
   if (!payload) return
-  // Read the envelope before asking who sent it: a bot post or an edit is not a
-  // message at all, and the allowlist check turned it into a warning the
-  // runbook never describes.
+  // Read the envelope before deciding anything: a bot post or an edit is not a
+  // message at all, and a stranger's DM is the relay's to refuse by name
+  // (`reply.ignored`), not this client's to drop.
   const message = readMessageEvent(payload, eventId)
   if (!message) return
-  if (message.userId !== options.allowedUserId) {
-    options.logger.warn("slack.not_allowed", { user: message.userId })
-    return
-  }
   // The event id travelled with the message: the relay dedupes it against the
   // store, so a restart or a second relay copy cannot handle it twice.
   await options.onMessage?.(message)
