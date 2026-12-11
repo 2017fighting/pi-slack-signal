@@ -41,6 +41,51 @@ interface PendingAsk {
   timer: ReturnType<typeof setTimeout> | undefined
 }
 
+/**
+ * Previews, joined from pi's `tool_call` input by `(toolCallId, questionIndex,
+ * optionIndex)`. The plugin's prompt event deliberately omits preview bodies
+ * and says only `hasPreview`, so this cache is where the message gets its
+ * content: a miss leaves the option marked, never broken.
+ */
+type PreviewCache = Map<string, Map<string, string>>
+
+function previewKey(questionIndex: number, optionIndex: number): string {
+  return `${questionIndex}:${optionIndex}`
+}
+
+function rememberPreviews(cache: PreviewCache, toolCallId: string, input: unknown): void {
+  if (!input || typeof input !== "object") return
+  const questions = (input as { questions?: unknown }).questions
+  if (!Array.isArray(questions)) return
+
+  const byOption: Map<string, string> = new Map()
+  questions.forEach((question, questionIndex) => {
+    const options = (question as { options?: unknown } | null)?.options
+    if (!Array.isArray(options)) return
+    options.forEach((option, optionIndex) => {
+      const preview = (option as { preview?: unknown } | null)?.preview
+      if (typeof preview === "string" && preview.length > 0) {
+        byOption.set(previewKey(questionIndex, optionIndex), preview)
+      }
+    })
+  })
+
+  if (byOption.size > 0) cache.set(toolCallId, byOption)
+}
+
+/** The questionnaire as it will be sent, with whatever previews the tool call gave us. */
+function withPreviews(questions: AskQuestion[], toolCallId: string, cache: PreviewCache): AskQuestion[] {
+  const byOption = cache.get(toolCallId)
+  if (!byOption) return questions
+  return questions.map((q) => ({
+    ...q,
+    options: q.options.map((opt) => {
+      const preview = byOption.get(previewKey(q.index, opt.index))
+      return preview === undefined ? opt : { ...opt, preview }
+    }),
+  }))
+}
+
 /** The facts a socket reports, captured once per session. */
 interface SessionFacts {
   cwd: string
@@ -91,6 +136,7 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
   /** The session's own facts, captured once: a reconnect reuses them. */
   let current: SessionFacts | undefined
   const pendingAsks = new Map<string, PendingAsk>()
+  const previews: PreviewCache = new Map()
   const inFlightRequests = new Map<string, string>()
   const unsubscribers: Array<() => void> = []
 
@@ -101,6 +147,7 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
     }
     pendingAsks.clear()
     inFlightRequests.clear()
+    previews.clear()
   }
 
   const controller: SignalController = {
@@ -279,6 +326,14 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
     logger.info("settled", { instanceId, sessionId, status: notice.status, noticeId: frame.noticeId })
   })
 
+  // The full tool input, previews included, arrives before the prompt event and
+  // is the only carrier of a preview body.
+  pi.on("tool_call", (event) => {
+    const call = event as { toolName?: string; toolCallId?: string; input?: unknown }
+    if (call.toolName !== "ask_user_question" || typeof call.toolCallId !== "string") return
+    rememberPreviews(previews, call.toolCallId, call.input)
+  })
+
   unsubscribers.push(
     pi.events.on(ASK_USER_PROMPT_EVENT, (data: unknown) => {
       if (closed || !current) return
@@ -307,11 +362,21 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
           machine,
           cwd: current.cwd,
           toolCallId: entry.toolCallId,
-          questions: entry.questions,
+          questions: withPreviews(entry.questions, entry.toolCallId, previews),
           openedAt: entry.openedAt,
         }
         send(frame)
-        logger.info("ask.open", { instanceId, sessionId, toolCallId: entry.toolCallId, delayMs: delay })
+        previews.delete(entry.toolCallId)
+        logger.info("ask.open", {
+          instanceId,
+          sessionId,
+          toolCallId: entry.toolCallId,
+          delayMs: delay,
+          previews: entry.questions.reduce(
+            (count, q) => count + q.options.filter((opt) => opt.preview !== undefined).length,
+            0,
+          ),
+        })
       }, delay)
       entry.timer.unref?.()
       pendingAsks.set(parsed.toolCallId, entry)

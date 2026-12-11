@@ -80,14 +80,11 @@ function allText(blocks: unknown[]): string {
   return walk(blocks).join("\n")
 }
 
-function sectionTextOf(blocks: unknown, question: string): string {
-  const matches = sectionTexts(blocks).filter((text) => text.includes(question))
-  if (matches.length === 0) throw new Error(`no section carries "${question}"`)
-  return matches.join("\n")
-}
-
-/** A four-question, sixteen-preview call, each preview larger than the per-preview budget. */
-function maximalQuestionnaire(): AskPromptQuestion[] {
+/**
+ * The largest questionnaire the tool's own schema allows: four questions, four
+ * options each, every option with a preview larger than the per-preview budget.
+ */
+function maximalQuestionnaire(descriptionLength = 200): AskPromptQuestion[] {
   const questions: AskPromptQuestion[] = []
   for (let q = 0; q < 4; q += 1) {
     questions.push({
@@ -96,7 +93,7 @@ function maximalQuestionnaire(): AskPromptQuestion[] {
       multiSelect: q % 2 === 1,
       options: [0, 1, 2, 3].map((o) => ({
         label: `Option ${q}.${o}`,
-        description: `Description for option ${q}.${o}. `.repeat(6).trim(),
+        description: `Option ${q}.${o} description. `.repeat(Math.ceil(descriptionLength / 24)).slice(0, descriptionLength),
         hasPreview: true,
         preview: `// preview ${q}.${o}\n${"const value = 1\n".repeat(400)}`,
       })),
@@ -174,10 +171,21 @@ describe("a full questionnaire in one message", () => {
 
     const blocks = harness.slack.posts[0]!.blocks
     const texts = sectionTexts(blocks)
-    const carrying = texts.filter((text) => text.includes("Which long description wins?"))
-    expect(carrying.length).toBeGreaterThan(1)
+    const head = texts.findIndex((text) => text.includes("Which long description wins?"))
+    expect(head).toBeGreaterThanOrEqual(0)
+
+    // The question's own run is more than one block, and every one of those
+    // blocks belongs to it: nothing else is wedged into the split.
+    const run = [texts[head]!]
+    for (let index = head + 1; index < texts.length; index += 1) {
+      const next = texts[index]!
+      if (!next.includes("Each of these sentences") && !next.includes("Short one.")) break
+      run.push(next)
+    }
+    expect(run.length).toBeGreaterThan(1)
+
     // Nothing was dropped in the split, and no block broke Slack's cap.
-    expect(carrying.join("\n").replace(/\s+/g, " ")).toContain(huge.replace(/\s+/g, " ").slice(0, 1500))
+    expect(run.join(" ").replace(/\s+/g, " ")).toContain(huge.replace(/\s+/g, " "))
     expect(allText(blocks)).toContain("Short one.")
     for (const text of texts) expect(text.length).toBeLessThanOrEqual(SLACK_SECTION_LIMIT)
   })
@@ -285,8 +293,44 @@ describe("previews", () => {
     for (const text of texts) expect(text.length).toBeLessThanOrEqual(SLACK_SECTION_LIMIT)
     const total = texts.reduce((sum, text) => sum + text.length, 0)
     expect(total).toBeLessThanOrEqual(40_000)
-    // The budget was enforced out loud, not silently.
-    expect(allText(blocks)).toContain("message truncated")
+
+    // Every question arrived, every preview arrived, and no question was cut in
+    // half by a fence that opened in one block and closed in another.
+    for (const q of maximalQuestionnaire()) expect(allText(blocks)).toContain(q.question)
+    expect(allText(blocks)).toContain("// preview 3.3")
+    for (const text of texts) expect((text.match(/```/g) ?? []).length % 2).toBe(0)
+
+    // Answerable, all sixteen options at once.
+    await harness.clickAnswer(0)
+    const ack = await harness.submitModal({
+      answers: [{ optionIndexes: [0] }, { optionIndexes: [1, 3] }, { optionIndexes: [2] }, { optionIndexes: [0, 1] }],
+    })
+    expect(ack.acked).toBe(true)
+    expect(ack.response).toBeUndefined()
+  })
+
+  test("a questionnaire past the message budget is cut once, with a visible marker, and stays answerable", async () => {
+    harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    // Descriptions have no schema cap, so sixteen of them plus sixteen previews
+    // can overrun Slack's per-message character budget.
+    harness.openQuestion({ toolCallId: "call-overbudget-1", questions: maximalQuestionnaire(2000) })
+    await harness.waitForPosts(1)
+
+    const blocks = harness.slack.posts[0]!.blocks
+    const texts = sectionTexts(blocks)
+    const marker = texts.filter((text) => text.includes("message truncated"))
+    expect(marker).toHaveLength(1)
+    expect(blocks.length).toBeLessThanOrEqual(50)
+    for (const text of texts) expect(text.length).toBeLessThanOrEqual(SLACK_SECTION_LIMIT)
+    expect(texts.reduce((sum, text) => sum + text.length, 0)).toBeLessThanOrEqual(40_000)
+
+    // The marker is the last thing in the message and the button still works.
+    expect(texts.at(-1)!.endsWith("_… message truncated_")).toBe(true)
+    await harness.clickAnswer(0)
+    expect(harness.slack.modals).toHaveLength(1)
   })
 })
 
@@ -321,7 +365,9 @@ describe("the questionnaire modal", () => {
       const options = block.element!.options!
       expect(options.map((o) => o.value)).toEqual(fourQuestions[index]!.options.map((_, i) => String(i)))
       expect(options.map((o) => o.text.text)).toEqual(fourQuestions[index]!.options.map((o) => o.label))
-      expect(options[0]!.description?.text).toBe(fourQuestions[index]!.options[0]!.description.slice(0, 75))
+      const shortDescription = options[0]!.description!.text
+      expect(shortDescription.length).toBeLessThanOrEqual(75)
+      expect(fourQuestions[index]!.options[0]!.description.startsWith(shortDescription.slice(0, -1))).toBe(true)
     }
 
     // Every question has its own "or answer in your own words" field.

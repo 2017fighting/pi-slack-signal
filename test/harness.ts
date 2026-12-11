@@ -607,8 +607,21 @@ function fakePiHost(input: { cwd: string; sessionId: string }): FakePiHost {
     getSessionName: () => undefined,
   } as unknown as ExtensionAPI
 
+  /** Handlers that returned a promise, so a test can await the event's drain. */
+  const inFlight = new Set<Promise<unknown>>()
+
   const dispatch = async (event: string, payload: unknown): Promise<void> => {
-    for (const handler of handlers.get(event) ?? []) await handler(payload, { ...ctx, mode } as ExtensionContext)
+    const running: Promise<unknown>[] = []
+    for (const handler of handlers.get(event) ?? []) {
+      const result = handler(payload, { ...ctx, mode } as ExtensionContext)
+      if (result instanceof Promise) {
+        const tracked = result.catch(() => undefined)
+        inFlight.add(tracked)
+        void tracked.finally(() => inFlight.delete(tracked))
+        running.push(tracked)
+      }
+    }
+    await Promise.all(running)
   }
 
   return {
