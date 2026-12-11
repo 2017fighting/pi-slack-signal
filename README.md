@@ -12,8 +12,8 @@ bot that drives the agent.
 > connects to the relay from `PISIG_URL` and `PISIG_TOKEN` (or a config file), each settled
 > run posts one DM with its status and final text, a pending question arrives with the whole
 > questionnaire and is answered from Slack, a reply in a notice's thread continues the run,
-> lifecycle and operations are covered, and the relay ships as a container image. The design
-> is settled in [the spec](.scratch/pi-slack-signal/spec.md) and broken into
+> and an operator has a status command, a health endpoint and a runbook. The design is
+> settled in [the spec](.scratch/pi-slack-signal/spec.md) and broken into
 > [nine dependency-ordered tickets](.scratch/pi-slack-signal/issues/).
 
 ## What it does
