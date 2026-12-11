@@ -32,6 +32,8 @@ export interface HarnessOptions {
   staleAfterMs?: number
   /** How often the relay looks for a silent instance, so a test need not wait 15 s. */
   sweepMs?: number
+  /** A fast retry policy, so a rate-limit test need not wait out the real backoff. */
+  retry?: { attempts: number; baseBackoffMs: number; maxBackoffMs: number }
   /** How long the extension waits for `tool_result` after `blocked: false` before degrading. */
   resultWaitMs?: number
 }
@@ -178,6 +180,13 @@ export interface Slack extends SlackSurface {
   ephemerals: SlackEphemeral[]
   /** Hold the next `postMessage` in flight until `release()` is called, simulating Slack HTTP latency. */
   pauseNextPost(): PausedCall
+  /**
+   * Make the next `postMessage` calls fail the way Slack's API does: a rate
+   * limit (`retryAfterMs`) or a transient 5xx when it is omitted.
+   */
+  failNextPost(options: { times?: number; retryAfterMs?: number }): void
+  /** How many `postMessage` calls have been attempted, failures included. */
+  readonly postAttempts: number
 }
 
 export async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
@@ -208,6 +217,7 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
       heartbeatMs: options.relayHeartbeatMs ?? 15_000,
       staleAfterMs: options.staleAfterMs,
       sweepMs: options.sweepMs,
+      ...(options.retry ? { retry: options.retry } : {}),
       onFrame: (direction, frame) => frames.push({ direction, frame }),
       logger: relayLogger,
     })
@@ -403,12 +413,22 @@ function findButton(blocks: unknown): { action_id: string; value: string } | und
 
 export function fakeSlack(): Slack {
   let pendingPause: { markStarted: () => void; gate: Promise<void> } | undefined
+  let failPosts = 0
+  let failRetryAfterMs: number | undefined
+  let postAttempts = 0
   const slack: Slack = {
     posts: [],
     opens: [],
     updates: [],
     modals: [],
     ephemerals: [],
+    failNextPost({ times = 1, retryAfterMs } = {}) {
+      failPosts = times
+      failRetryAfterMs = retryAfterMs
+    },
+    get postAttempts() {
+      return postAttempts
+    },
     pauseNextPost() {
       let markStarted!: () => void
       let release!: () => void
@@ -426,6 +446,17 @@ export function fakeSlack(): Slack {
       return { channelId: `D${slack.opens.length}` }
     },
     async postMessage(input) {
+      postAttempts += 1
+      if (failPosts > 0) {
+        failPosts -= 1
+        if (failRetryAfterMs !== undefined) {
+          throw Object.assign(new Error("An API error occurred: ratelimited"), {
+            code: "ratelimited",
+            retryAfter: failRetryAfterMs / 1000,
+          })
+        }
+        throw Object.assign(new Error("An API error occurred: internal_error"), { status: 503 })
+      }
       if (pendingPause) {
         const pause = pendingPause
         pendingPause = undefined

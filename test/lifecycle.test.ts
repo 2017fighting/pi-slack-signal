@@ -273,3 +273,42 @@ describe("a Slack event delivered twice", () => {
     expect(dupe).toMatchObject({ eventId: "Ev0001" })
   })
 })
+
+describe("a Slack call that fails", () => {
+  test("retries a rate-limited post with backoff, logs the retry, and still posts", async () => {
+    harness = await startHarness()
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    // The first `chat.postMessage` is rate-limited; the retry succeeds.
+    harness.slack.failNextPost({ retryAfterMs: 20, times: 1 })
+
+    await harness.settle({ text: "after a rate limit" })
+    await harness.waitForPosts(1)
+
+    expect(harness.postTexts()[0]).toContain("after a rate limit")
+    expect(harness.slack.postAttempts).toBe(2)
+
+    const retry = harness.logLines.find((line) => line.event === "slack.retry")
+    expect(retry).toMatchObject({ action: "postMessage", attempt: 1, reason: "rate_limited", retryAfterMs: 20 })
+    expect(JSON.stringify(harness.logLines)).not.toContain(TEST_TOKEN)
+  })
+
+  test("gives up after the last attempt without taking the relay or the terminal down", async () => {
+    harness = await startHarness({ retry: { attempts: 3, baseBackoffMs: 10, maxBackoffMs: 20 } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    harness.slack.failNextPost({ times: 3 })
+    await harness.settle({ text: "never lands" })
+    await Bun.sleep(300)
+
+    // The failure is logged with its stage, and the socket still carries the next frame.
+    const failed = harness.logLines.find((line) => line.event === "slack.failed")
+    expect(failed).toMatchObject({ action: "postMessage" })
+
+    await harness.settle({ text: "the next run still works" })
+    await harness.waitForPosts(1)
+    expect(harness.postTexts()[0]).toContain("the next run still works")
+  })
+})

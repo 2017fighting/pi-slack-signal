@@ -56,6 +56,7 @@ import {
   terminalClosedBlocks,
   terminalClosedText,
 } from "./slack.ts"
+import { withSlackRetry, type RetryPolicy } from "./retry.ts"
 import type { NoticeRecord, Presence, Store } from "./store.ts"
 
 export const SERVER_VERSION = "0.1.0"
@@ -80,6 +81,8 @@ export interface RelayOptions {
   /** How often the relay looks for a silent instance; defaults to `heartbeatMs`. */
   sweepMs?: number
   logger?: Logger
+  /** How a Slack call is retried; the default waits out a rate limit three times. */
+  retry?: RetryPolicy
   onFrame?: (direction: "in" | "out", frame: PluginFrame | RelayFrame) => void
   now?: () => number
 }
@@ -120,7 +123,7 @@ export function createRelay(options: RelayOptions): Relay {
     { notice: NoticeRecord; replyTs: string; userId: string; text: string }
   >()
   const store = options.store
-  const slack = options.slack
+  const slackSurface = options.slack
 
   function withQuestionLock<T>(toolCallId: string, work: () => Promise<T>): Promise<T> {
     const previous = questionLocks.get(toolCallId) ?? Promise.resolve()
@@ -141,6 +144,15 @@ export function createRelay(options: RelayOptions): Relay {
     const method = level === "error" ? options.logger.error : level === "warn" ? options.logger.warn : options.logger.info
     method.call(options.logger, event, fields)
   }
+
+  /**
+   * Every Slack call goes through the retry policy: a rate limit or a transient
+   * transport error is waited out and retried, and a call that never succeeds
+   * costs the message, never the plugin or the terminal. `undefined` means Slack
+   * did not answer — never that the operation was refused.
+   */
+  const callSlack = <T>(action: string, call: () => Promise<T>): Promise<T | undefined> =>
+    withSlackRetry(action, call, { logger: options.logger ?? silentLogger, policy: options.retry })
 
   const send = (socket: ServerWebSocket<SocketData>, frame: RelayFrame): void => {
     const outgoing: RelayFrame = { ...frame, v: FRAME_VERSION }
@@ -199,10 +211,15 @@ export function createRelay(options: RelayOptions): Relay {
     })
   }
 
-  async function ensureDmChannel(): Promise<string> {
+  /**
+   * The DM's channel id, opened once and remembered. `undefined` means Slack
+   * could not be reached, which is a skipped message, never a crash.
+   */
+  async function ensureDmChannel(): Promise<string | undefined> {
     let channelId = await store.getDmChannel(options.allowedUserId)
     if (!channelId) {
-      const opened = await slack.openConversation({ userId: options.allowedUserId })
+      const opened = await callSlack("openConversation", () => slackSurface.openConversation({ userId: options.allowedUserId }))
+      if (!opened) return undefined
       channelId = opened.channelId
       await store.putDmChannel(options.allowedUserId, channelId)
       log("dm.opened", { channel: channelId })
@@ -218,22 +235,22 @@ export function createRelay(options: RelayOptions): Relay {
       // ended had expired it) and nothing is posted a second time.
       if (existing.state === "expired") {
         await store.putQuestion({ ...existing, state: "pending", updatedAt: now() })
-        await slack.updateMessage({
-          channel: existing.channel,
-          ts: existing.ts,
-          text: questionText({
-            machine: existing.machine,
-            shortSessionId: existing.sessionId.slice(0, 8),
-            questions: existing.questions,
-          }),
-          blocks: questionBlocks({
-            machine: existing.machine,
-            cwd: existing.cwd,
-            shortSessionId: existing.sessionId.slice(0, 8),
-            toolCallId: existing.toolCallId,
-            questions: existing.questions,
-          }),
-        })
+        await callSlack("updateMessage", () => slackSurface.updateMessage({
+            channel: existing.channel,
+            ts: existing.ts,
+            text: questionText({
+              machine: existing.machine,
+              shortSessionId: existing.sessionId.slice(0, 8),
+              questions: existing.questions,
+            }),
+            blocks: questionBlocks({
+              machine: existing.machine,
+              cwd: existing.cwd,
+              shortSessionId: existing.sessionId.slice(0, 8),
+              toolCallId: existing.toolCallId,
+              questions: existing.questions,
+            }),
+          }))
         log("ask.reopen", {
           instanceId: existing.instanceId,
           toolCallId: existing.toolCallId,
@@ -248,8 +265,12 @@ export function createRelay(options: RelayOptions): Relay {
     }
 
     const channelId = await ensureDmChannel()
+    if (!channelId) {
+      log("ask.post.skipped", { instanceId: frame.instanceId, toolCallId: frame.toolCallId, reason: "slack_unavailable" }, "warn")
+      return
+    }
     const shortSessionId = frame.sessionId.slice(0, 8)
-    const posted = await slack.postMessage({
+    const posted = await callSlack("postMessage", () => slackSurface.postMessage({
       channel: channelId,
       text: questionText({
         machine: frame.machine,
@@ -263,7 +284,13 @@ export function createRelay(options: RelayOptions): Relay {
         toolCallId: frame.toolCallId,
         questions: frame.questions,
       }),
-    })
+    }))
+    if (!posted) {
+      // Slack never answered, so there is no message to key a decision to. A
+      // record without a ts would be a card that cannot be edited or expired.
+      log("ask.post.skipped", { instanceId: frame.instanceId, toolCallId: frame.toolCallId, reason: "slack_unavailable" }, "warn")
+      return
+    }
 
     const at = now()
     await store.putQuestion({
@@ -290,9 +317,13 @@ export function createRelay(options: RelayOptions): Relay {
 
   async function handleSettled(frame: SettledFrame): Promise<void> {
     const channelId = await ensureDmChannel()
+    if (!channelId) {
+      log("post.skipped", { instanceId: frame.instanceId, noticeId: frame.noticeId, reason: "slack_unavailable" }, "warn")
+      return
+    }
 
     const shortSessionId = frame.sessionId.slice(0, 8)
-    const posted = await slack.postMessage({
+    const posted = await callSlack("postMessage", () => slackSurface.postMessage({
       channel: channelId,
       text: noticeText({
         status: frame.status,
@@ -309,7 +340,11 @@ export function createRelay(options: RelayOptions): Relay {
         text: frame.text,
         truncated: frame.truncated,
       }),
-    })
+    }))
+    if (!posted) {
+      log("post.skipped", { instanceId: frame.instanceId, noticeId: frame.noticeId, reason: "slack_unavailable" }, "warn")
+      return
+    }
 
     // The notice is the reply's only handle: the thread is keyed by this ts, so
     // the mapping is written before Slack can deliver a reply to it.
@@ -379,18 +414,18 @@ export function createRelay(options: RelayOptions): Relay {
 
     if (owner.kind === "question") {
       log("reply.refused", { toolCallId: owner.toolCallId, ts: event.ts, reason: "question_message" })
-      await slack.postEphemeral({
-        channel: event.channel,
-        user: event.userId,
-        text: REPLY_UNDER_QUESTION_TEXT,
-      })
+      await callSlack("postEphemeral", () => slackSurface.postEphemeral({
+          channel: event.channel,
+          user: event.userId,
+          text: REPLY_UNDER_QUESTION_TEXT,
+        }))
       return
     }
 
     const notice = await store.getNotice(owner.noticeId)
     if (!notice) {
       log("reply.refused", { noticeId: owner.noticeId, ts: event.ts, reason: "notice_missing" }, "warn")
-      await slack.postEphemeral({ channel: event.channel, user: event.userId, text: REPLY_GONE_TEXT })
+      await callSlack("postEphemeral", () => slackSurface.postEphemeral({ channel: event.channel, user: event.userId, text: REPLY_GONE_TEXT }))
       return
     }
 
@@ -398,13 +433,13 @@ export function createRelay(options: RelayOptions): Relay {
     const live = (await store.getPresence(notice.instanceId)) !== undefined && socket !== undefined
     if (!live) {
       log("reply.refused", { noticeId: notice.noticeId, instanceId: notice.instanceId, reason: "gone" })
-      await slack.postEphemeral({ channel: event.channel, user: event.userId, text: REPLY_GONE_TEXT })
+      await callSlack("postEphemeral", () => slackSurface.postEphemeral({ channel: event.channel, user: event.userId, text: REPLY_GONE_TEXT }))
       return
     }
 
     if (notice.state !== "settled") {
       log("reply.refused", { noticeId: notice.noticeId, instanceId: notice.instanceId, reason: "already_continued" })
-      await slack.postEphemeral({ channel: event.channel, user: event.userId, text: REPLY_ALREADY_CONTINUED_TEXT })
+      await callSlack("postEphemeral", () => slackSurface.postEphemeral({ channel: event.channel, user: event.userId, text: REPLY_ALREADY_CONTINUED_TEXT }))
       return
     }
 
@@ -439,13 +474,15 @@ export function createRelay(options: RelayOptions): Relay {
         replyId: frame.replyId,
         reason: frame.code ?? "refused",
       })
-      await slack.postEphemeral({
-        channel,
-        user: pending?.userId ?? options.allowedUserId,
-        // The plugin refused the frame itself: a run started, or the session
-        // no longer holds this notice.
-        text: frame.code === "not_found" ? REPLY_GONE_TEXT : REPLY_EXPIRED_TEXT,
-      })
+      if (channel) {
+        await callSlack("postEphemeral", () => slackSurface.postEphemeral({
+          channel,
+          user: pending?.userId ?? options.allowedUserId,
+          // The plugin refused the frame itself: a run started, or the session
+          // no longer holds this notice.
+          text: frame.code === "not_found" ? REPLY_GONE_TEXT : REPLY_EXPIRED_TEXT,
+        }))
+      }
       return
     }
 
@@ -459,25 +496,25 @@ export function createRelay(options: RelayOptions): Relay {
     }
 
     const shortSessionId = notice.sessionId.slice(0, 8)
-    await slack.updateMessage({
-      channel: notice.channel,
-      ts: notice.ts,
-      text: continuedNoticeText({
-        status: notice.status,
-        machine: notice.machine,
-        shortSessionId,
-        reply: pending?.text ?? "",
-      }),
-      blocks: continuedNoticeBlocks({
-        status: notice.status,
-        machine: notice.machine,
-        cwd: notice.cwd,
-        shortSessionId,
-        reply: pending?.text ?? "",
-        text: notice.text,
-        truncated: notice.truncated,
-      }),
-    })
+    await callSlack("updateMessage", () => slackSurface.updateMessage({
+        channel: notice.channel,
+        ts: notice.ts,
+        text: continuedNoticeText({
+          status: notice.status,
+          machine: notice.machine,
+          shortSessionId,
+          reply: pending?.text ?? "",
+        }),
+        blocks: continuedNoticeBlocks({
+          status: notice.status,
+          machine: notice.machine,
+          cwd: notice.cwd,
+          shortSessionId,
+          reply: pending?.text ?? "",
+          text: notice.text,
+          truncated: notice.truncated,
+        }),
+      }))
     log("reply.accepted", {
       instanceId: notice.instanceId,
       noticeId: notice.noticeId,
@@ -502,38 +539,39 @@ export function createRelay(options: RelayOptions): Relay {
         const record = await store.getQuestion(interaction.value)
         if (!record) {
           log("ask.click.missing", { toolCallId: interaction.value, userId: interaction.userId }, "warn")
-          if (interaction.channelId) {
-            await slack.postEphemeral({
-              channel: interaction.channelId,
-              user: interaction.userId,
-              text: QUESTION_GONE_TEXT,
-            })
+          const channel = interaction.channelId
+          if (channel) {
+            await callSlack("postEphemeral", () => slackSurface.postEphemeral({
+                channel,
+                user: interaction.userId,
+                text: QUESTION_GONE_TEXT,
+              }))
           }
           return
         }
         if (record.state !== "pending") {
           log("ask.click.stale", { toolCallId: record.toolCallId, state: record.state })
-          await slack.postEphemeral({
-            channel: record.channel,
-            user: interaction.userId,
-            text: record.state === "expired" ? SESSION_ENDED_TEXT : ALREADY_SETTLED_TEXT,
-          })
+          await callSlack("postEphemeral", () => slackSurface.postEphemeral({
+              channel: record.channel,
+              user: interaction.userId,
+              text: record.state === "expired" ? SESSION_ENDED_TEXT : ALREADY_SETTLED_TEXT,
+            }))
           return
         }
         const live = (await store.getPresence(record.instanceId)) !== undefined && sockets.has(record.instanceId)
         if (!live) {
           log("ask.click.offline", { instanceId: record.instanceId, toolCallId: record.toolCallId }, "warn")
-          await slack.postEphemeral({
-            channel: record.channel,
-            user: interaction.userId,
-            text: INSTANCE_OFFLINE_TEXT,
-          })
+          await callSlack("postEphemeral", () => slackSurface.postEphemeral({
+              channel: record.channel,
+              user: interaction.userId,
+              text: INSTANCE_OFFLINE_TEXT,
+            }))
           return
         }
-        await slack.openModal({
-          triggerId: interaction.triggerId,
-          view: questionModal({ toolCallId: record.toolCallId, questions: record.questions }),
-        })
+        await callSlack("openModal", () => slackSurface.openModal({
+            triggerId: interaction.triggerId,
+            view: questionModal({ toolCallId: record.toolCallId, questions: record.questions }),
+          }))
         log("ask.modal.open", {
           instanceId: record.instanceId,
           toolCallId: record.toolCallId,
@@ -560,11 +598,11 @@ export function createRelay(options: RelayOptions): Relay {
       if (record.state !== "pending") {
         await ack()
         log("ask.submit.stale", { toolCallId, state: record.state })
-        await slack.postEphemeral({
-          channel: record.channel,
-          user: interaction.userId,
-          text: record.state === "expired" ? SESSION_ENDED_TEXT : ALREADY_SETTLED_TEXT,
-        })
+        await callSlack("postEphemeral", () => slackSurface.postEphemeral({
+            channel: record.channel,
+            user: interaction.userId,
+            text: record.state === "expired" ? SESSION_ENDED_TEXT : ALREADY_SETTLED_TEXT,
+          }))
         return
       }
 
@@ -581,11 +619,11 @@ export function createRelay(options: RelayOptions): Relay {
       const socket = sockets.get(record.instanceId)
       if (!socket || !(await store.getPresence(record.instanceId))) {
         log("ask.submit.offline", { instanceId: record.instanceId, toolCallId }, "warn")
-        await slack.postEphemeral({
-          channel: record.channel,
-          user: interaction.userId,
-          text: "This pi session is not currently connected.",
-        })
+        await callSlack("postEphemeral", () => slackSurface.postEphemeral({
+            channel: record.channel,
+            user: interaction.userId,
+            text: "This pi session is not currently connected.",
+          }))
         return
       }
 
@@ -631,23 +669,23 @@ export function createRelay(options: RelayOptions): Relay {
     if (frame.ok) {
       const answers = pending?.answers ?? []
       await store.putQuestion({ ...record, state: "answered-slack", updatedAt: now() })
-      await slack.updateMessage({
-        channel: record.channel,
-        ts: record.ts,
-        text: answeredQuestionText({
-          machine: record.machine,
-          shortSessionId,
-          questions: record.questions,
-          answers,
-        }),
-        blocks: answeredQuestionBlocks({
-          machine: record.machine,
-          cwd: record.cwd,
-          shortSessionId,
-          questions: record.questions,
-          answers,
-        }),
-      })
+      await callSlack("updateMessage", () => slackSurface.updateMessage({
+          channel: record.channel,
+          ts: record.ts,
+          text: answeredQuestionText({
+            machine: record.machine,
+            shortSessionId,
+            questions: record.questions,
+            answers,
+          }),
+          blocks: answeredQuestionBlocks({
+            machine: record.machine,
+            cwd: record.cwd,
+            shortSessionId,
+            questions: record.questions,
+            answers,
+          }),
+        }))
       log("ask.edit", {
         instanceId: record.instanceId,
         toolCallId: record.toolCallId,
@@ -662,21 +700,21 @@ export function createRelay(options: RelayOptions): Relay {
     if (frame.code === "not_found") {
       if (record.state === "pending") {
         await store.putQuestion({ ...record, state: "answered-terminal", updatedAt: now() })
-        await slack.updateMessage({
-          channel: record.channel,
-          ts: record.ts,
-          text: alreadyAnsweredText({
-            machine: record.machine,
-            shortSessionId,
-            questions: record.questions,
-          }),
-          blocks: alreadyAnsweredBlocks({
-            machine: record.machine,
-            cwd: record.cwd,
-            shortSessionId,
-            questions: record.questions,
-          }),
-        })
+        await callSlack("updateMessage", () => slackSurface.updateMessage({
+            channel: record.channel,
+            ts: record.ts,
+            text: alreadyAnsweredText({
+              machine: record.machine,
+              shortSessionId,
+              questions: record.questions,
+            }),
+            blocks: alreadyAnsweredBlocks({
+              machine: record.machine,
+              cwd: record.cwd,
+              shortSessionId,
+              questions: record.questions,
+            }),
+          }))
         log("ask.edit", {
           instanceId: record.instanceId,
           toolCallId: record.toolCallId,
@@ -685,20 +723,20 @@ export function createRelay(options: RelayOptions): Relay {
           state: "already-answered",
         })
       }
-      await slack.postEphemeral({
-        channel: record.channel,
-        user: userId,
-        text: "This question was already answered. Nothing was changed.",
-      })
+      await callSlack("postEphemeral", () => slackSurface.postEphemeral({
+          channel: record.channel,
+          user: userId,
+          text: "This question was already answered. Nothing was changed.",
+        }))
       log("ask.ephemeral", { toolCallId: record.toolCallId, channel: record.channel, reason: "not_found" })
       return
     }
 
-    await slack.postEphemeral({
-      channel: record.channel,
-      user: userId,
-      text: frame.reason ? `Answer was refused: ${frame.reason}` : "Answer was refused by pi.",
-    })
+    await callSlack("postEphemeral", () => slackSurface.postEphemeral({
+        channel: record.channel,
+        user: userId,
+        text: frame.reason ? `Answer was refused: ${frame.reason}` : "Answer was refused by pi.",
+      }))
     log("ask.ephemeral", { toolCallId: record.toolCallId, channel: record.channel, reason: frame.code ?? "refused" })
   }
 
@@ -727,21 +765,21 @@ export function createRelay(options: RelayOptions): Relay {
     const shortSessionId = record.sessionId.slice(0, 8)
     if (frame.outcome === "cancelled") {
       await store.putQuestion({ ...record, state: "cancelled-terminal", updatedAt: now() })
-      await slack.updateMessage({
-        channel: record.channel,
-        ts: record.ts,
-        text: terminalCancelledText({
-          machine: record.machine,
-          shortSessionId,
-          questions: record.questions,
-        }),
-        blocks: terminalCancelledBlocks({
-          machine: record.machine,
-          cwd: record.cwd,
-          shortSessionId,
-          questions: record.questions,
-        }),
-      })
+      await callSlack("updateMessage", () => slackSurface.updateMessage({
+          channel: record.channel,
+          ts: record.ts,
+          text: terminalCancelledText({
+            machine: record.machine,
+            shortSessionId,
+            questions: record.questions,
+          }),
+          blocks: terminalCancelledBlocks({
+            machine: record.machine,
+            cwd: record.cwd,
+            shortSessionId,
+            questions: record.questions,
+          }),
+        }))
       log("ask.edit", {
         instanceId: record.instanceId,
         toolCallId: record.toolCallId,
@@ -754,21 +792,21 @@ export function createRelay(options: RelayOptions): Relay {
 
     if (frame.outcome === "unknown") {
       await store.putQuestion({ ...record, state: "answered-terminal", updatedAt: now() })
-      await slack.updateMessage({
-        channel: record.channel,
-        ts: record.ts,
-        text: terminalClosedText({
-          machine: record.machine,
-          shortSessionId,
-          questions: record.questions,
-        }),
-        blocks: terminalClosedBlocks({
-          machine: record.machine,
-          cwd: record.cwd,
-          shortSessionId,
-          questions: record.questions,
-        }),
-      })
+      await callSlack("updateMessage", () => slackSurface.updateMessage({
+          channel: record.channel,
+          ts: record.ts,
+          text: terminalClosedText({
+            machine: record.machine,
+            shortSessionId,
+            questions: record.questions,
+          }),
+          blocks: terminalClosedBlocks({
+            machine: record.machine,
+            cwd: record.cwd,
+            shortSessionId,
+            questions: record.questions,
+          }),
+        }))
       log("ask.edit", {
         instanceId: record.instanceId,
         toolCallId: record.toolCallId,
@@ -781,23 +819,23 @@ export function createRelay(options: RelayOptions): Relay {
     }
 
     await store.putQuestion({ ...record, state: "answered-terminal", updatedAt: now() })
-    await slack.updateMessage({
-      channel: record.channel,
-      ts: record.ts,
-      text: terminalAnsweredText({
-        machine: record.machine,
-        shortSessionId,
-        questions: record.questions,
-        answers: frame.answers,
-      }),
-      blocks: terminalAnsweredBlocks({
-        machine: record.machine,
-        cwd: record.cwd,
-        shortSessionId,
-        questions: record.questions,
-        answers: frame.answers,
-      }),
-    })
+    await callSlack("updateMessage", () => slackSurface.updateMessage({
+        channel: record.channel,
+        ts: record.ts,
+        text: terminalAnsweredText({
+          machine: record.machine,
+          shortSessionId,
+          questions: record.questions,
+          answers: frame.answers,
+        }),
+        blocks: terminalAnsweredBlocks({
+          machine: record.machine,
+          cwd: record.cwd,
+          shortSessionId,
+          questions: record.questions,
+          answers: frame.answers,
+        }),
+      }))
     log("ask.edit", {
       instanceId: record.instanceId,
       toolCallId: record.toolCallId,
@@ -823,21 +861,21 @@ export function createRelay(options: RelayOptions): Relay {
         if (!current || current.state !== "pending") return
         await store.putQuestion({ ...current, state: "expired", updatedAt: now() })
         const shortSessionId = current.sessionId.slice(0, 8)
-        await slack.updateMessage({
-          channel: current.channel,
-          ts: current.ts,
-          text: sessionEndedText({
-            machine: current.machine,
-            shortSessionId,
-            questions: current.questions,
-          }),
-          blocks: sessionEndedBlocks({
-            machine: current.machine,
-            cwd: current.cwd,
-            shortSessionId,
-            questions: current.questions,
-          }),
-        })
+        await callSlack("updateMessage", () => slackSurface.updateMessage({
+            channel: current.channel,
+            ts: current.ts,
+            text: sessionEndedText({
+              machine: current.machine,
+              shortSessionId,
+              questions: current.questions,
+            }),
+            blocks: sessionEndedBlocks({
+              machine: current.machine,
+              cwd: current.cwd,
+              shortSessionId,
+              questions: current.questions,
+            }),
+          }))
         log("ask.expire", {
           instanceId: current.instanceId,
           toolCallId: current.toolCallId,
@@ -989,6 +1027,15 @@ export function createRelay(options: RelayOptions): Relay {
       await server.stop(true)
     },
   }
+}
+
+/** A relay built without a logger still runs: retries are logged nowhere, not crashed. */
+const silentLogger: Logger = {
+  debug: () => undefined,
+  info: () => undefined,
+  warn: () => undefined,
+  error: () => undefined,
+  scrub: (value) => value,
 }
 
 function message(error: unknown): string {
