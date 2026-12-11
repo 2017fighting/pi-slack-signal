@@ -157,7 +157,11 @@ question-to-message mapping lives under `pisig:question:<toolCallId>` (7-day TTL
 relay restart between post and answer leaves the `Answer` button working. Each notice lives
 under `pisig:notice:<noticeId>` (7-day TTL) with its thread pointer, and the move from
 `settled` to `continued` is a compare-and-swap, so two Slack deliveries of the same reply
-cannot both be accepted.
+cannot both be accepted. An answer in flight is stored too, so no restart loses it: a modal
+submission waits under `pisig:submission:<requestId>` until the plugin's verdict says which
+answers won, and a forwarded thread reply waits under `pisig:reply:<replyId>` until its ack.
+Taking either record is a get-and-delete, so a redelivered verdict or ack moves the DM once,
+and a reconnect replays a reply still owed an ack instead of leaving the thread silent.
 
 | Key | TTL | Why |
 | --- | --- | --- |
@@ -166,6 +170,8 @@ cannot both be accepted.
 | `pisig:question:<toolCallId>` | 7 days, sliding | the card a restart must still answer |
 | `pisig:thread:<channel>:<ts>` | as its question or notice | which message a thread replies to |
 | `pisig:notice:<noticeId>` | 7 days | a reply the next day still finds its thread |
+| `pisig:submission:<requestId>` | 15 min | the answers a restart must still render |
+| `pisig:reply:<replyId>` | 15 min | the reply a restart must still ack |
 | `pisig:dedupe:<eventId>` | 1 hour | Slack retries within minutes |
 
 ## The image
