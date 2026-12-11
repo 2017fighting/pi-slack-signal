@@ -185,6 +185,11 @@ export interface Harness {
   health(): Promise<{ status: number; body: Record<string, unknown> }>
   /** Wait until `/healthz` counts this many live instances. */
   waitForInstances(count: number): Promise<void>
+  /**
+   * A second, raw peer on the relay: for a frame this build would never send,
+   * such as an older plugin's v1 frame. Nothing is faked on the relay side.
+   */
+  dialRaw(): Promise<RawSocket>
   waitForPosts(count: number): Promise<void>
   waitForUpdates(count: number): Promise<void>
   waitForEphemerals(count: number): Promise<void>
@@ -213,6 +218,12 @@ export interface SessionRig {
   /** Answer a question by its `toolCallId`, whichever Slack message carries it. */
   signal(): SignalController
   stop(): void
+}
+
+/** A raw socket to the relay, for driving a frame this build's own plugin would never send. */
+export interface RawSocket {
+  send(frame: unknown): void
+  close(): void
 }
 
 export interface PausedCall {
@@ -426,6 +437,17 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
         await Bun.sleep(20)
       }
       throw new Error(`timed out waiting for ${count} live instance(s)`)
+    },
+    dialRaw: async () => {
+      const socket = new WebSocket(relay.url)
+      await new Promise<void>((resolve, reject) => {
+        socket.addEventListener("open", () => resolve(), { once: true })
+        socket.addEventListener("error", () => reject(new Error("raw socket failed to open")), { once: true })
+      })
+      return {
+        send: (frame) => socket.send(JSON.stringify(frame)),
+        close: () => socket.close(),
+      }
     },
     health: async () => {
       const response = await fetch(new URL("/healthz", relay.url.replace(/^ws/, "http")))
