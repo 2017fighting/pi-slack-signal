@@ -1,12 +1,22 @@
 import { WebClient } from "@slack/web-api"
 import { SocketModeClient } from "@slack/socket-mode"
 import type { Logger } from "@pi-slack-signal/core"
-import type { SlackPost, SlackSurface } from "./slack.ts"
+import {
+  parseSlackInteraction,
+  type SlackAck,
+  type SlackEphemeral,
+  type SlackInteraction,
+  type SlackOpenModal,
+  type SlackPost,
+  type SlackSurface,
+  type SlackUpdate,
+} from "./slack.ts"
 
 /**
  * The Slack app, over the two official clients. Bolt is not a dependency: the
- * whole surface is `conversations.open` out, `chat.postMessage` out, and a
- * Socket Mode socket in. Credentials exist only here, in the relay process.
+ * whole surface is `conversations.open`, `chat.postMessage`, `chat.update`,
+ * `views.open`, `chat.postEphemeral` out, and a Socket Mode socket in.
+ * Credentials exist only here, in the relay process.
  */
 export interface LiveSlackOptions {
   botToken: string
@@ -17,6 +27,8 @@ export interface LiveSlackOptions {
   allowedUserId: string
   /** An inbound Socket Mode event, already deduped by `event_id`. */
   onEvent?: (event: Record<string, unknown>) => void
+  /** An inbound Socket Mode interactive payload (`block_actions`, `view_submission`, `view_closed`). */
+  onInteraction?: (interaction: SlackInteraction, ack: SlackAck) => Promise<void> | void
 }
 
 export interface LiveSlack extends SlackSurface {
@@ -48,19 +60,67 @@ export function createLiveSlack(options: LiveSlackOptions): LiveSlack {
       return { channel: input.channel, ts: posted.ts }
     },
 
+    async updateMessage(input: SlackUpdate) {
+      const updated = await web.chat.update({
+        channel: input.channel,
+        ts: input.ts,
+        text: input.text,
+        blocks: input.blocks as never[],
+      })
+      return { channel: input.channel, ts: updated.ts ?? input.ts }
+    },
+
+    async openModal(input: SlackOpenModal) {
+      await web.views.open({
+        trigger_id: input.triggerId,
+        view: input.view as never,
+      })
+    },
+
+    async postEphemeral(input: SlackEphemeral) {
+      await web.chat.postEphemeral({
+        channel: input.channel,
+        user: input.user,
+        text: input.text,
+      })
+    },
+
     async start() {
-      // Slack redelivers an event it did not see acknowledged, so the dedupe is
-      // here, on `event_id`, before anything else reads the payload.
-      socket.on("slack_event", async ({ ack, body, event_id, event }) => {
-        await ack()
-        if (event_id) {
-          if (seen.has(event_id)) {
-            options.logger.info("slack.dedupe", { eventId: event_id })
+      // Every Socket Mode envelope passes through `slack_event`: route
+      // interactive payloads without pre-acking so `view_submission` can reply
+      // with `response_action: "errors"` when needed.
+      socket.on("slack_event", async ({ ack, type, body }) => {
+        if (type === "interactive") {
+          const interaction = parseSlackInteraction(body)
+          if (!interaction) {
+            await ack()
             return
           }
-          seen.add(event_id)
+          if (interaction.userId !== options.allowedUserId) {
+            await ack()
+            options.logger.warn("slack.not_allowed", { user: interaction.userId })
+            return
+          }
+          if (!options.onInteraction) {
+            await ack()
+            return
+          }
+          await options.onInteraction(interaction, ack as SlackAck)
+          return
         }
-        const payload = event as Record<string, unknown> | undefined
+
+        await ack()
+        if (type !== "events_api" || !body || typeof body !== "object") return
+        const envelope = body as { event_id?: unknown; event?: Record<string, unknown> }
+        const eventId = typeof envelope.event_id === "string" ? envelope.event_id : undefined
+        if (eventId) {
+          if (seen.has(eventId)) {
+            options.logger.info("slack.dedupe", { eventId })
+            return
+          }
+          seen.add(eventId)
+        }
+        const payload = envelope.event
         if (!payload) return
         const user = typeof payload.user === "string" ? payload.user : undefined
         if (user !== options.allowedUserId) {

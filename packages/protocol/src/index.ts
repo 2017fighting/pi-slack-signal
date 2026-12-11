@@ -60,6 +60,69 @@ export interface SettledFrame extends FrameBase {
   settledAt: number
 }
 
+export interface AskOption {
+  /** 0-based index into the question's options, matching upstream's `optionIndexes`. */
+  index: number
+  label: string
+  description: string
+  hasPreview: boolean
+  /** Optional markdown preview body, attached by later tickets without reshaping this frame. */
+  preview?: string
+}
+
+export interface AskQuestion {
+  /** 0-based index into the questionnaire, matching upstream's `questionIndex`. */
+  index: number
+  question: string
+  header: string
+  multiSelect: boolean
+  options: AskOption[]
+}
+
+/** A questionnaire still open after the configured delay: one DM message per tool call. */
+export interface AskOpenFrame extends FrameBase {
+  type: "ask.open"
+  instanceId: string
+  sessionId: string
+  machine: string
+  cwd: string
+  toolCallId: string
+  questions: AskQuestion[]
+  openedAt: number
+}
+
+/** One question's answer in upstream `rpiv:ask-user:answer` shape. */
+export interface AskAnswerEntry {
+  questionIndex: number
+  optionIndexes?: number[]
+  text?: string
+  notes?: string
+}
+
+/** Relay -> plugin: forward the user's modal submission untouched to the question plugin. */
+export interface AskAnswerFrame extends FrameBase {
+  type: "ask.answer"
+  instanceId: string
+  toolCallId: string
+  requestId: string
+  answers: AskAnswerEntry[]
+  globalNote?: string
+}
+
+/** Rejection codes emitted by `rpiv:ask-user:answer-result`. */
+export type AskVerdictCode = "not_found" | "invalid_payload" | "invalid_answer" | "unsupported_host"
+
+/** Plugin -> relay: the question plugin's authoritative verdict for one `ask.answer`. */
+export interface AskVerdictFrame extends FrameBase {
+  type: "ask.verdict"
+  instanceId: string
+  toolCallId: string
+  requestId: string
+  ok: boolean
+  code?: AskVerdictCode
+  reason?: string
+}
+
 export interface PingFrame extends FrameBase {
   type: "ping"
   at: number
@@ -71,15 +134,16 @@ export interface PongFrame extends FrameBase {
 }
 
 /** Frames a plugin may send. */
-export type PluginFrame = HelloFrame | SessionFrame | SettledFrame | PongFrame
+export type PluginFrame = HelloFrame | SessionFrame | AskOpenFrame | AskVerdictFrame | SettledFrame | PongFrame
 
 /** Frames a relay may send. */
-export type RelayFrame = HelloOkFrame | PingFrame
+export type RelayFrame = HelloOkFrame | AskAnswerFrame | PingFrame
 
 export type AnyFrame = PluginFrame | RelayFrame
 
-const PLUGIN_TYPES = new Set(["hello", "session", "settled", "pong"])
-const RELAY_TYPES = new Set(["hello.ok", "ping"])
+const PLUGIN_TYPES = new Set(["hello", "session", "ask.open", "ask.verdict", "settled", "pong"])
+const RELAY_TYPES = new Set(["hello.ok", "ask.answer", "ping"])
+const VERDICT_CODES = new Set<AskVerdictCode>(["not_found", "invalid_payload", "invalid_answer", "unsupported_host"])
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null
@@ -87,6 +151,45 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isString(value: unknown): value is string {
   return typeof value === "string"
+}
+
+function isAskOption(value: unknown): value is AskOption {
+  if (!isRecord(value)) return false
+  if (typeof value.index !== "number" || !Number.isInteger(value.index) || value.index < 0) return false
+  if (!isString(value.label) || !isString(value.description)) return false
+  if (typeof value.hasPreview !== "boolean") return false
+  if (value.preview !== undefined && !isString(value.preview)) return false
+  return true
+}
+
+function isAskQuestion(value: unknown): value is AskQuestion {
+  if (!isRecord(value)) return false
+  if (typeof value.index !== "number" || !Number.isInteger(value.index) || value.index < 0) return false
+  if (!isString(value.question) || !isString(value.header)) return false
+  if (typeof value.multiSelect !== "boolean") return false
+  if (!Array.isArray(value.options) || !value.options.every(isAskOption)) return false
+  return true
+}
+
+function isAskAnswerEntry(value: unknown): value is AskAnswerEntry {
+  if (!isRecord(value)) return false
+  if (typeof value.questionIndex !== "number" || !Number.isInteger(value.questionIndex) || value.questionIndex < 0) {
+    return false
+  }
+  if (
+    value.optionIndexes !== undefined &&
+    (!Array.isArray(value.optionIndexes) ||
+      !value.optionIndexes.every((n) => typeof n === "number" && Number.isInteger(n) && n >= 0))
+  ) {
+    return false
+  }
+  if (value.text !== undefined && !isString(value.text)) return false
+  if (value.notes !== undefined && !isString(value.notes)) return false
+  return true
+}
+
+function isVerdictCode(value: unknown): value is AskVerdictCode {
+  return isString(value) && VERDICT_CODES.has(value as AskVerdictCode)
 }
 
 /** A frame this build understands, or `undefined` for anything else on the wire. */
@@ -111,6 +214,19 @@ export function decodePluginFrame(raw: string): PluginFrame | undefined {
       if (!isString(parsed.machine) || !isString(parsed.cwd)) return undefined
       if (!(parsed.name === null || isString(parsed.name))) return undefined
       return parsed as unknown as SessionFrame
+    case "ask.open":
+      if (!isString(parsed.instanceId) || !isString(parsed.sessionId)) return undefined
+      if (!isString(parsed.machine) || !isString(parsed.cwd) || !isString(parsed.toolCallId)) return undefined
+      if (!Array.isArray(parsed.questions) || parsed.questions.length === 0) return undefined
+      if (!parsed.questions.every(isAskQuestion)) return undefined
+      if (typeof parsed.openedAt !== "number") return undefined
+      return parsed as unknown as AskOpenFrame
+    case "ask.verdict":
+      if (!isString(parsed.instanceId) || !isString(parsed.toolCallId) || !isString(parsed.requestId)) return undefined
+      if (typeof parsed.ok !== "boolean") return undefined
+      if (parsed.code !== undefined && !isVerdictCode(parsed.code)) return undefined
+      if (parsed.reason !== undefined && !isString(parsed.reason)) return undefined
+      return parsed as unknown as AskVerdictFrame
     case "settled":
       if (!isString(parsed.instanceId) || !isString(parsed.noticeId)) return undefined
       if (!isString(parsed.sessionId) || !isString(parsed.machine) || !isString(parsed.cwd)) return undefined
@@ -141,6 +257,11 @@ export function decodeRelayFrame(raw: string): RelayFrame | undefined {
     case "hello.ok":
       if (!isString(parsed.instanceId) || typeof parsed.heartbeatMs !== "number") return undefined
       return parsed as unknown as HelloOkFrame
+    case "ask.answer":
+      if (!isString(parsed.instanceId) || !isString(parsed.toolCallId) || !isString(parsed.requestId)) return undefined
+      if (!Array.isArray(parsed.answers) || !parsed.answers.every(isAskAnswerEntry)) return undefined
+      if (parsed.globalNote !== undefined && !isString(parsed.globalNote)) return undefined
+      return parsed as unknown as AskAnswerFrame
     case "ping":
       return typeof parsed.at === "number" ? (parsed as unknown as PingFrame) : undefined
     default:

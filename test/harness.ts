@@ -5,7 +5,16 @@ import { join } from "node:path"
 import { createRelay, type Relay } from "../packages/relay/src/relay.ts"
 import { createSignal, type SignalController } from "../packages/extension/src/signal.ts"
 import { createLogger, type LogLine } from "@pi-slack-signal/core"
-import type { SlackPost, SlackSurface } from "../packages/relay/src/slack.ts"
+import type {
+  SlackAckResponse,
+  SlackEphemeral,
+  SlackInputValue,
+  SlackInteraction,
+  SlackOpenModal,
+  SlackPost,
+  SlackSurface,
+  SlackUpdate,
+} from "../packages/relay/src/slack.ts"
 import type { Store } from "../packages/relay/src/store.ts"
 import { memoryStore } from "../packages/relay/src/store.ts"
 
@@ -23,6 +32,27 @@ export interface HarnessOptions {
   staleAfterMs?: number
 }
 
+export interface AskPromptQuestion {
+  question: string
+  header: string
+  multiSelect: boolean
+  options: Array<{ label: string; description: string; hasPreview: boolean }>
+}
+
+export interface OpenQuestionHandle {
+  toolCallId: string
+  /** Close the questionnaire from the terminal side (answered or cancelled). */
+  closeFromTerminal(): void
+  /** The accepted external answer payload, if an external answer won the gate. */
+  readonly externalAnswer: Record<string, unknown> | undefined
+}
+
+export interface AckResult {
+  acked: boolean
+  response: SlackAckResponse
+  elapsedMs: number
+}
+
 /**
  * The DM-boundary harness the spec's Testing Decisions name: the real extension
  * and the real relay in one process, a fake pi host driving events in, a fake
@@ -34,6 +64,8 @@ export interface Harness {
   relay: Relay
   logLines: LogLine[]
   frames: Array<{ direction: "in" | "out"; frame: { v: number; type: string } }>
+  /** Every raw payload emitted onto pi's bus on `rpiv:ask-user:answer`. */
+  emittedAnswers: Array<Record<string, unknown>>
   logFile: string
   sessionId: string
   shortSessionId: string
@@ -43,11 +75,24 @@ export interface Harness {
   startSession(mode?: string): void
   /** Fire `agent_settled` for the current run. */
   settle(options?: { aborted?: boolean; text?: string }): Promise<void>
+  /** Open a questionnaire on the bus the way `ask_user_question` does in `pi-switch`. */
+  openQuestion(input: { toolCallId: string; questions: AskPromptQuestion[] }): OpenQuestionHandle
+  /** Click the Answer button on a posted DM message (reads action_id/value from the rendered button). */
+  clickAnswer(postIndex?: number, options?: { userId?: string; triggerId?: string }): Promise<AckResult>
+  /** Close the most recently opened modal without submitting. */
+  closeModal(options?: { userId?: string }): Promise<AckResult>
+  /** Submit the most recently opened modal with an optional radio option index and/or free text. */
+  submitModal(input: { optionIndex?: number; text?: string; userId?: string }): Promise<AckResult>
   waitForConnect(): Promise<void>
   /** Cut every live plugin socket, the way a dropped connection would. */
   dropConnections(): void
+  /** Stop the relay and start a fresh one on the same port sharing the same store. */
+  restartRelay(): Promise<void>
   waitForPosts(count: number): Promise<void>
+  waitForUpdates(count: number): Promise<void>
+  waitForEphemerals(count: number): Promise<void>
   postTexts(): string[]
+  updateTexts(): string[]
   extensionLog(): LogLine[]
   close(): Promise<void>
 }
@@ -56,6 +101,9 @@ export interface Slack extends SlackSurface {
   /** Every post the relay made, with the ts Slack answered with. */
   posts: Array<SlackPost & { ts: string }>
   opens: string[]
+  updates: SlackUpdate[]
+  modals: SlackOpenModal[]
+  ephemerals: SlackEphemeral[]
 }
 
 export async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
@@ -70,21 +118,26 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
   const frames: Array<{ direction: "in" | "out"; frame: { v: number; type: string } }> = []
   const slack = fakeSlack()
 
-  const relay = createRelay({
-    port: 0,
-    token: TEST_TOKEN,
-    allowedUserId: TEST_USER,
-    store,
-    slack,
-    heartbeatMs: options.relayHeartbeatMs ?? 15_000,
-    staleAfterMs: options.staleAfterMs,
-    onFrame: (direction, frame) => frames.push({ direction, frame }),
-    logger: createLogger({
-      source: "relay",
-      secrets: [TEST_TOKEN],
-      sink: { write: (line) => logLines.push(line) },
-    }),
+  const relayLogger = createLogger({
+    source: "relay",
+    secrets: [TEST_TOKEN],
+    sink: { write: (line) => logLines.push(line) },
   })
+
+  const makeRelay = (port: number): Relay =>
+    createRelay({
+      port,
+      token: TEST_TOKEN,
+      allowedUserId: TEST_USER,
+      store,
+      slack,
+      heartbeatMs: options.relayHeartbeatMs ?? 15_000,
+      staleAfterMs: options.staleAfterMs,
+      onFrame: (direction, frame) => frames.push({ direction, frame }),
+      logger: relayLogger,
+    })
+
+  let relay = makeRelay(0)
   await relay.ready()
 
   const host = fakePiHost({ cwd, sessionId })
@@ -100,12 +153,27 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
     logFile,
   })
 
+  const dispatchInteraction = async (interaction: SlackInteraction): Promise<AckResult> => {
+    const started = Date.now()
+    let acked = false
+    let response: SlackAckResponse
+    const ack = (payload?: SlackAckResponse): void => {
+      acked = true
+      response = payload
+    }
+    await relay.handleInteraction(interaction, ack)
+    return { acked, response, elapsedMs: Date.now() - started }
+  }
+
   const harness: Harness = {
     slack,
     store,
-    relay,
+    get relay() {
+      return relay
+    },
     logLines,
     frames,
+    emittedAnswers: host.emittedAnswers,
     logFile,
     sessionId,
     shortSessionId: sessionId.slice(0, 8),
@@ -116,10 +184,86 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
       host.setLastAssistantText(text)
       await host.settled(aborted)
     },
+    openQuestion: (input) => host.openQuestion(input),
+    clickAnswer: async (postIndex = 0, opts = {}) => {
+      const post = slack.posts[postIndex]
+      if (!post) throw new Error(`no Slack post at index ${postIndex}`)
+      const button = findButton(post.blocks)
+      if (!button) throw new Error(`no button found on Slack post ${postIndex}`)
+      return dispatchInteraction({
+        type: "block_actions",
+        userId: opts.userId ?? TEST_USER,
+        triggerId: opts.triggerId ?? `trig-${Date.now()}`,
+        actionId: button.action_id,
+        value: button.value,
+        channelId: post.channel,
+        messageTs: post.ts,
+      })
+    },
+    closeModal: async (opts = {}) => {
+      const modal = slack.modals.at(-1)
+      if (!modal) throw new Error("no opened modal to close")
+      return dispatchInteraction({
+        type: "view_closed",
+        userId: opts.userId ?? TEST_USER,
+        callbackId: String(modal.view.callback_id ?? ""),
+        privateMetadata: String(modal.view.private_metadata ?? ""),
+      })
+    },
+    submitModal: async ({ optionIndex, text, userId }) => {
+      const modal = slack.modals.at(-1)
+      if (!modal) throw new Error("no opened modal to submit")
+      const blocks = modal.view.blocks as Array<{
+        block_id?: string
+        element?: { type?: string; action_id?: string; options?: Array<{ value: string }> }
+      }>
+      const radioBlock = blocks.find((b) => b.element?.type === "radio_buttons")
+      const textBlock = blocks.find((b) => b.element?.type === "plain_text_input")
+      const values: Record<string, Record<string, SlackInputValue>> = {}
+      if (radioBlock?.block_id && radioBlock.element?.action_id) {
+        const picked = optionIndex !== undefined ? radioBlock.element.options?.[optionIndex] : undefined
+        values[radioBlock.block_id] = {
+          [radioBlock.element.action_id]: {
+            type: "radio_buttons",
+            selected_option: picked ? { value: picked.value } : null,
+          },
+        }
+      }
+      if (textBlock?.block_id && textBlock.element?.action_id) {
+        values[textBlock.block_id] = {
+          [textBlock.element.action_id]: {
+            type: "plain_text_input",
+            value: text ?? null,
+          },
+        }
+      }
+      return dispatchInteraction({
+        type: "view_submission",
+        userId: userId ?? TEST_USER,
+        callbackId: modal.view.callback_id,
+        privateMetadata: modal.view.private_metadata,
+        values,
+      })
+    },
     waitForConnect: () => waitUntil(() => frames.some((f) => f.frame.type === "session"), "the session frame"),
     dropConnections: () => relay.dropConnections(),
+    restartRelay: async () => {
+      const port = Number(new URL(relay.url).port)
+      const sessionsBefore = frames.filter((f) => f.frame.type === "session").length
+      await relay.close()
+      relay = makeRelay(port)
+      await relay.ready()
+      await waitUntil(
+        () => frames.filter((f) => f.frame.type === "session").length > sessionsBefore,
+        "extension to reconnect to restarted relay",
+        5000,
+      )
+    },
     waitForPosts: (count) => waitUntil(() => slack.posts.length >= count, `${count} Slack post(s)`),
+    waitForUpdates: (count) => waitUntil(() => slack.updates.length >= count, `${count} Slack update(s)`),
+    waitForEphemerals: (count) => waitUntil(() => slack.ephemerals.length >= count, `${count} Slack ephemeral(s)`),
     postTexts: () => slack.posts.map((post) => [post.text, ...flatBlocks(post.blocks)].join("\n")),
+    updateTexts: () => slack.updates.map((upd) => [upd.text, ...flatBlocks(upd.blocks)].join("\n")),
     extensionLog: () => readLog(logFile),
     close: async () => {
       controller.stop()
@@ -163,10 +307,33 @@ export async function waitUntil(predicate: () => boolean, what: string, timeoutM
   throw new Error(`timed out waiting for ${what}`)
 }
 
+function findButton(blocks: unknown): { action_id: string; value: string } | undefined {
+  if (Array.isArray(blocks)) {
+    for (const item of blocks) {
+      const found = findButton(item)
+      if (found) return found
+    }
+    return undefined
+  }
+  if (!blocks || typeof blocks !== "object") return undefined
+  const record = blocks as Record<string, unknown>
+  if (record.type === "button" && typeof record.action_id === "string" && typeof record.value === "string") {
+    return { action_id: record.action_id, value: record.value }
+  }
+  for (const value of Object.values(record)) {
+    const found = findButton(value)
+    if (found) return found
+  }
+  return undefined
+}
+
 export function fakeSlack(): Slack {
   const slack: Slack = {
     posts: [],
     opens: [],
+    updates: [],
+    modals: [],
+    ephemerals: [],
     async openConversation({ userId }) {
       slack.opens.push(userId)
       return { channelId: `D${slack.opens.length}` }
@@ -176,22 +343,151 @@ export function fakeSlack(): Slack {
       slack.posts.push(post)
       return { channel: input.channel, ts: post.ts }
     },
+    async updateMessage(input) {
+      slack.updates.push(input)
+      return { channel: input.channel, ts: input.ts }
+    },
+    async openModal(input) {
+      slack.modals.push(input)
+    },
+    async postEphemeral(input) {
+      slack.ephemerals.push(input)
+    },
   }
   return slack
 }
 
 interface FakePiHost {
   pi: ExtensionAPI
+  emittedAnswers: Array<Record<string, unknown>>
   startSession(mode: string): void
   settled(aborted: boolean): Promise<void>
   setLastAssistantText(text: string): void
+  openQuestion(input: { toolCallId: string; questions: AskPromptQuestion[] }): OpenQuestionHandle
 }
 
 /** A pi that is only what this extension touches: its events, its ctx, its session. */
 function fakePiHost(input: { cwd: string; sessionId: string }): FakePiHost {
   const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>()
+  const busListeners = new Map<string, Set<(data: unknown) => void>>()
+  const emittedAnswers: Array<Record<string, unknown>> = []
   let lastAssistantText = ""
   let mode = "tui"
+
+  const bus = {
+    emit(channel: string, data: unknown): void {
+      if (channel === "rpiv:ask-user:answer" && data && typeof data === "object") {
+        emittedAnswers.push(data as Record<string, unknown>)
+      }
+      for (const listener of [...(busListeners.get(channel) ?? [])]) {
+        listener(data)
+      }
+    },
+    on(channel: string, listener: (data: unknown) => void): () => void {
+      let set = busListeners.get(channel)
+      if (!set) {
+        set = new Set()
+        busListeners.set(channel, set)
+      }
+      set.add(listener)
+      return () => {
+        set.delete(listener)
+      }
+    },
+  }
+
+  // Faithful answer-channel gate mirroring pi-switch/packages/ask-user-question/answer-channel.ts
+  // and tool/external-answer.ts so tests exercise the real bus contract.
+  interface GateEntry {
+    toolCallId: string
+    questions: AskPromptQuestion[]
+    host: "tui" | "rpc"
+    settled: boolean
+    externalAnswer?: Record<string, unknown>
+  }
+  const openQuestions = new Map<string, GateEntry>()
+
+  bus.on("rpiv:ask-user:answer", (data: unknown) => {
+    const payload = data && typeof data === "object" && !Array.isArray(data) ? (data as Record<string, unknown>) : null
+    const requestId = typeof payload?.requestId === "string" ? payload.requestId : undefined
+    const toolCallId = typeof payload?.toolCallId === "string" ? payload.toolCallId : undefined
+    const reply = (code?: string, reason?: string) => {
+      bus.emit("rpiv:ask-user:answer-result", {
+        ok: code === undefined,
+        ...(code ? { code, reason } : {}),
+        ...(requestId !== undefined ? { requestId } : {}),
+        ...(toolCallId !== undefined ? { toolCallId } : {}),
+      })
+    }
+
+    if (!payload) return reply("invalid_payload", "payload must be an object")
+    if (payload.requestId !== undefined && requestId === undefined) {
+      return reply("invalid_payload", "requestId must be a string")
+    }
+    if (toolCallId === undefined) return reply("invalid_payload", "toolCallId must be a string")
+
+    const target = openQuestions.get(toolCallId)
+    if (!target || target.settled) return reply("not_found", `no open questionnaire for tool call ${toolCallId}`)
+    if (target.host === "rpc") return reply("unsupported_host", "this host shows the questions in its own dialogs")
+
+    const answers = payload.answers
+    if (!Array.isArray(answers)) return reply("invalid_payload", "answers must be an array")
+    const byQuestion = new Map<number, Record<string, unknown>>()
+    for (const entry of answers) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        return reply("invalid_payload", "each answer must be an object")
+      }
+      const record = entry as Record<string, unknown>
+      const idx = record.questionIndex
+      if (typeof idx !== "number" || !Number.isInteger(idx)) {
+        return reply("invalid_payload", "questionIndex must be an integer")
+      }
+      if (idx < 0 || idx >= target.questions.length) {
+        return reply("invalid_answer", `questionIndex ${idx} out of range`)
+      }
+      if (byQuestion.has(idx)) return reply("invalid_answer", `question ${idx} answered twice`)
+      byQuestion.set(idx, record)
+    }
+    for (let i = 0; i < target.questions.length; i += 1) {
+      const q = target.questions[i]!
+      const entry = byQuestion.get(i)
+      if (!entry) return reply("invalid_answer", `no answer for question ${i}`)
+      const { optionIndexes, text } = entry
+      if (optionIndexes !== undefined && (!Array.isArray(optionIndexes) || !optionIndexes.every(Number.isInteger))) {
+        return reply("invalid_payload", `question ${i}: optionIndexes must be an array of integers`)
+      }
+      if (text !== undefined && typeof text !== "string") {
+        return reply("invalid_payload", `question ${i}: text must be a string`)
+      }
+      const picked = (optionIndexes ?? []) as number[]
+      if (picked.some((n) => n < 0 || n >= q.options.length)) {
+        return reply("invalid_answer", `question ${i}: option index out of range`)
+      }
+      if (new Set(picked).size !== picked.length) {
+        return reply("invalid_answer", `question ${i}: option index repeated`)
+      }
+      if (text !== undefined && text.trim().length === 0) {
+        return reply("invalid_answer", `question ${i}: text is blank`)
+      }
+      if (picked.length === 0 && text === undefined) {
+        return reply("invalid_answer", `question ${i}: needs optionIndexes or text`)
+      }
+      if (!q.multiSelect) {
+        if (picked.length > 0 && text !== undefined) {
+          return reply("invalid_answer", `question ${i}: single-select takes optionIndexes or text, not both`)
+        }
+        if (picked.length > 1) {
+          return reply("invalid_answer", `question ${i}: single-select takes one option`)
+        }
+      }
+    }
+
+    target.settled = true
+    target.externalAnswer = payload
+    openQuestions.delete(toolCallId)
+    reply()
+    bus.emit("rpiv:ask-user:blocked", { active: false, toolCallId })
+  })
 
   const entries = (): unknown[] => [
     { type: "message", id: "u1", parentId: null, timestamp: "2026-01-01T00:00:00.000Z", message: { role: "user", content: [{ type: "text", text: "go" }] } },
@@ -247,7 +543,7 @@ function fakePiHost(input: { cwd: string; sessionId: string }): FakePiHost {
       handlers.set(event, list)
       return () => {}
     },
-    events: { emit() {}, on: () => () => {} },
+    events: bus,
     sendUserMessage() {},
     registerCommand() {},
     registerTool() {},
@@ -260,6 +556,7 @@ function fakePiHost(input: { cwd: string; sessionId: string }): FakePiHost {
 
   return {
     pi,
+    emittedAnswers,
     setLastAssistantText: (text) => {
       lastAssistantText = text
     },
@@ -268,5 +565,28 @@ function fakePiHost(input: { cwd: string; sessionId: string }): FakePiHost {
       void dispatch("session_start", { type: "session_start", reason: "startup" })
     },
     settled: (aborted) => dispatch("agent_settled", { type: "agent_settled", aborted }),
+    openQuestion: ({ toolCallId, questions }) => {
+      const entry: GateEntry = {
+        toolCallId,
+        questions,
+        host: mode === "rpc" ? "rpc" : "tui",
+        settled: false,
+      }
+      openQuestions.set(toolCallId, entry)
+      bus.emit("rpiv:ask-user:prompt", { toolCallId, questions })
+      bus.emit("rpiv:ask-user:blocked", { active: true, toolCallId })
+      return {
+        toolCallId,
+        closeFromTerminal() {
+          if (entry.settled) return
+          entry.settled = true
+          openQuestions.delete(toolCallId)
+          bus.emit("rpiv:ask-user:blocked", { active: false, toolCallId })
+        },
+        get externalAnswer() {
+          return entry.externalAnswer
+        },
+      }
+    },
   }
 }

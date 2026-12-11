@@ -8,18 +8,37 @@ afterEach(async () => {
   harness = undefined
 })
 
-/** The spec's contract table, and nothing else. */
-const PLUGIN_FRAMES = ["hello", "session", "settled", "pong"]
-const RELAY_FRAMES = ["hello.ok", "ping"]
+/** The spec's contract table through ticket 02, and nothing else. */
+const PLUGIN_FRAMES = ["hello", "session", "ask.open", "ask.verdict", "settled", "pong"]
+const RELAY_FRAMES = ["hello.ok", "ask.answer", "ping"]
 
 describe("the wire", () => {
   test("carries only the frames the contract table names", async () => {
-    harness = await startHarness({ relayHeartbeatMs: 60 })
+    harness = await startHarness({ relayHeartbeatMs: 60, env: { PISIG_DELAY_SECONDS: "0.02" } })
     harness.startSession("tui")
     await harness.waitForConnect()
     await harness.settle({ text: "done" })
     await harness.waitForPosts(1)
-    await Bun.sleep(120)
+
+    harness.openQuestion({
+      toolCallId: "call-wire-1",
+      questions: [
+        {
+          question: "Continue?",
+          header: "Go",
+          multiSelect: false,
+          options: [
+            { label: "Yes", description: "Proceed now", hasPreview: false },
+            { label: "No", description: "Stop here", hasPreview: false },
+          ],
+        },
+      ],
+    })
+    await harness.waitForPosts(2)
+    await harness.clickAnswer(1)
+    await harness.submitModal({ optionIndex: 0 })
+    await harness.waitForUpdates(1)
+    await Bun.sleep(100)
 
     const seen = new Set(harness.frames.map((f) => f.frame.type))
     for (const type of seen) {
@@ -29,6 +48,10 @@ describe("the wire", () => {
     expect(seen.has("hello.ok")).toBe(true)
     expect(seen.has("session")).toBe(true)
     expect(seen.has("settled")).toBe(true)
+    expect(seen.has("ask.open")).toBe(true)
+    expect(seen.has("ask.answer")).toBe(true)
+    expect(seen.has("ask.verdict")).toBe(true)
+    for (const { frame } of harness.frames) expect(frame.v).toBe(1)
   })
 
   test("versions every frame and sends no unversioned frame", async () => {

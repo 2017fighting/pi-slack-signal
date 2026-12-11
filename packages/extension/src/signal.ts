@@ -3,6 +3,10 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import {
   FRAME_VERSION,
   decodeRelayFrame,
+  type AskOpenFrame,
+  type AskQuestion,
+  type AskVerdictCode,
+  type AskVerdictFrame,
   type HelloFrame,
   type PongFrame,
   type SettledFrame,
@@ -10,6 +14,7 @@ import {
 } from "@pi-slack-signal/protocol"
 import type { Logger } from "@pi-slack-signal/core"
 import {
+  delayMs,
   extensionLogger,
   isEnabled,
   machineName,
@@ -20,6 +25,21 @@ import {
   writeState,
   type Environment,
 } from "./config.ts"
+
+const ASK_USER_PROMPT_EVENT = "rpiv:ask-user:prompt"
+const ASK_USER_BLOCKED_EVENT = "rpiv:ask-user:blocked"
+const ASK_USER_ANSWER_EVENT = "rpiv:ask-user:answer"
+const ASK_USER_ANSWER_RESULT_EVENT = "rpiv:ask-user:answer-result"
+const VERDICT_CODES = new Set<AskVerdictCode>(["not_found", "invalid_payload", "invalid_answer", "unsupported_host"])
+
+/** One questionnaire waiting for its delay timer or already mirrored to the relay. */
+interface PendingAsk {
+  toolCallId: string
+  questions: AskQuestion[]
+  openedAt: number
+  posted: boolean
+  timer: ReturnType<typeof setTimeout> | undefined
+}
 
 /** The facts a socket reports, captured once per session. */
 interface SessionFacts {
@@ -70,6 +90,18 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
   let connected = false
   /** The session's own facts, captured once: a reconnect reuses them. */
   let current: SessionFacts | undefined
+  const pendingAsks = new Map<string, PendingAsk>()
+  const inFlightRequests = new Map<string, string>()
+  const unsubscribers: Array<() => void> = []
+
+  const clearPendingTimers = (): void => {
+    for (const ask of pendingAsks.values()) {
+      if (ask.timer) clearTimeout(ask.timer)
+      ask.timer = undefined
+    }
+    pendingAsks.clear()
+    inFlightRequests.clear()
+  }
 
   const controller: SignalController = {
     get instanceId() {
@@ -83,6 +115,9 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
     },
     stop() {
       closed = true
+      clearPendingTimers()
+      for (const unsub of unsubscribers) unsub()
+      unsubscribers.length = 0
       socket?.close(1000, "session ended")
       socket = undefined
       connected = false
@@ -161,6 +196,22 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
       if (frame.type === "ping") {
         const pong: PongFrame = { v: FRAME_VERSION, type: "pong", at: now() }
         send(pong)
+        return
+      }
+      if (frame.type === "ask.answer") {
+        inFlightRequests.set(frame.requestId, frame.toolCallId)
+        logger.info("ask.answer", {
+          instanceId,
+          sessionId,
+          toolCallId: frame.toolCallId,
+          requestId: frame.requestId,
+        })
+        pi.events.emit(ASK_USER_ANSWER_EVENT, {
+          toolCallId: frame.toolCallId,
+          requestId: frame.requestId,
+          answers: frame.answers,
+          ...(frame.globalNote !== undefined ? { globalNote: frame.globalNote } : {}),
+        })
       }
     })
 
@@ -228,7 +279,146 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
     logger.info("settled", { instanceId, sessionId, status: notice.status, noticeId: frame.noticeId })
   })
 
+  unsubscribers.push(
+    pi.events.on(ASK_USER_PROMPT_EVENT, (data: unknown) => {
+      if (closed || !current) return
+      const parsed = readPromptPayload(data)
+      if (!parsed) return
+      if (pendingAsks.has(parsed.toolCallId)) return
+
+      const delay = delayMs(env)
+      const entry: PendingAsk = {
+        toolCallId: parsed.toolCallId,
+        questions: parsed.questions,
+        openedAt: now(),
+        posted: false,
+        timer: undefined,
+      }
+      entry.timer = setTimeout(() => {
+        entry.timer = undefined
+        if (closed || !pendingAsks.has(parsed.toolCallId)) return
+        if (!connected || !current) return
+        entry.posted = true
+        const frame: AskOpenFrame = {
+          v: FRAME_VERSION,
+          type: "ask.open",
+          instanceId,
+          sessionId,
+          machine,
+          cwd: current.cwd,
+          toolCallId: entry.toolCallId,
+          questions: entry.questions,
+          openedAt: entry.openedAt,
+        }
+        send(frame)
+        logger.info("ask.open", { instanceId, sessionId, toolCallId: entry.toolCallId, delayMs: delay })
+      }, delay)
+      entry.timer.unref?.()
+      pendingAsks.set(parsed.toolCallId, entry)
+    }),
+  )
+
+  unsubscribers.push(
+    pi.events.on(ASK_USER_BLOCKED_EVENT, (data: unknown) => {
+      if (!data || typeof data !== "object") return
+      const payload = data as { active?: unknown; toolCallId?: unknown }
+      if (payload.active !== false || typeof payload.toolCallId !== "string") return
+      const entry = pendingAsks.get(payload.toolCallId)
+      if (!entry) return
+      if (entry.timer) {
+        clearTimeout(entry.timer)
+        entry.timer = undefined
+        pendingAsks.delete(payload.toolCallId)
+        logger.info("ask.cancelled", {
+          instanceId,
+          sessionId,
+          toolCallId: payload.toolCallId,
+          reason: "closed_before_delay",
+        })
+        return
+      }
+      pendingAsks.delete(payload.toolCallId)
+    }),
+  )
+
+  unsubscribers.push(
+    pi.events.on(ASK_USER_ANSWER_RESULT_EVENT, (data: unknown) => {
+      if (!data || typeof data !== "object") return
+      const payload = data as {
+        ok?: unknown
+        code?: unknown
+        reason?: unknown
+        requestId?: unknown
+        toolCallId?: unknown
+      }
+      if (typeof payload.requestId !== "string") return
+      const expectedToolCallId = inFlightRequests.get(payload.requestId)
+      if (!expectedToolCallId) return
+      inFlightRequests.delete(payload.requestId)
+
+      const toolCallId = typeof payload.toolCallId === "string" ? payload.toolCallId : expectedToolCallId
+      const code =
+        typeof payload.code === "string" && VERDICT_CODES.has(payload.code as AskVerdictCode)
+          ? (payload.code as AskVerdictCode)
+          : undefined
+      const verdict: AskVerdictFrame = {
+        v: FRAME_VERSION,
+        type: "ask.verdict",
+        instanceId,
+        toolCallId,
+        requestId: payload.requestId,
+        ok: payload.ok === true,
+        ...(code ? { code } : {}),
+        ...(typeof payload.reason === "string" ? { reason: payload.reason } : {}),
+      }
+      send(verdict)
+      logger.info("ask.verdict", {
+        instanceId,
+        sessionId,
+        toolCallId,
+        requestId: payload.requestId,
+        ok: verdict.ok,
+        ...(code ? { code } : {}),
+      })
+    }),
+  )
+
   return controller
+}
+
+function readPromptPayload(data: unknown): { toolCallId: string; questions: AskQuestion[] } | undefined {
+  if (!data || typeof data !== "object") return undefined
+  const record = data as { toolCallId?: unknown; questions?: unknown }
+  if (typeof record.toolCallId !== "string" || !Array.isArray(record.questions) || record.questions.length === 0) {
+    return undefined
+  }
+  const questions: AskQuestion[] = []
+  for (let qIndex = 0; qIndex < record.questions.length; qIndex += 1) {
+    const raw = record.questions[qIndex] as Record<string, unknown> | null
+    if (!raw || typeof raw !== "object") return undefined
+    if (typeof raw.question !== "string" || typeof raw.header !== "string") return undefined
+    if (!Array.isArray(raw.options) || raw.options.length === 0) return undefined
+    const options = []
+    for (let oIndex = 0; oIndex < raw.options.length; oIndex += 1) {
+      const opt = raw.options[oIndex] as Record<string, unknown> | null
+      if (!opt || typeof opt !== "object") return undefined
+      if (typeof opt.label !== "string" || typeof opt.description !== "string") return undefined
+      options.push({
+        index: oIndex,
+        label: opt.label,
+        description: opt.description,
+        hasPreview: Boolean(opt.hasPreview),
+      })
+    }
+    questions.push({
+      index: qIndex,
+      question: raw.question,
+      header: raw.header,
+      multiSelect: Boolean(raw.multiSelect),
+      options,
+    })
+  }
+  return { toolCallId: record.toolCallId, questions }
 }
 
 /** The run's last assistant text, straight from the session's own branch. */
