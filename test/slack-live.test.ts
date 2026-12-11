@@ -79,3 +79,21 @@ describe("a Slack event that is not a message from a person", () => {
   })
 })
 
+
+describe("a DM from a user who is not allowlisted", () => {
+  test("reaches the relay, which is what names reply.ignored", async () => {
+    const slack = boundary()
+
+    await slack.deliver(dm({ user: "U9STRANGER", ts: "1700000000.000200" }), "Ev00000002")
+
+    expect(slack.received).toEqual([
+      {
+        channel: "D1",
+        ts: "1700000000.000200",
+        userId: "U9STRANGER",
+        text: "continue please",
+        eventId: "Ev00000002",
+      },
+    ])
+  })
+})
