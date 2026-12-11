@@ -1,3 +1,4 @@
+import type { ServerWebSocket } from "bun"
 import type { LogLine } from "@pi-slack-signal/core"
 import {
   CLOSE_PROTOCOL,
@@ -7,6 +8,7 @@ import {
   type HelloFrame,
   type PingFrame,
   type PluginFrame,
+  type RelayFrame,
   type SettledFrame,
   type SessionFrame,
   decodePluginFrame,
@@ -31,11 +33,10 @@ export interface RelayOptions {
   token: string
   /** The one Slack user allowed to interact. Also the DM's owner. */
   allowedUserId: string
-  noticeChars: number
   store: Store
   slack: SlackSurface
   logger?: RelayLogger
-  onFrame?: (direction: "in" | "out", frame: { v: number; type: string }) => void
+  onFrame?: (direction: "in" | "out", frame: PluginFrame | RelayFrame) => void
   now?: () => number
 }
 
@@ -65,8 +66,8 @@ export function createRelay(options: RelayOptions): Relay {
     options.logger?.write({ ...fields, ts: new Date(now()).toISOString(), level, event })
   }
 
-  const send = (socket: ServerWebSocket<SocketData>, frame: unknown): void => {
-    const outgoing = { v: FRAME_VERSION, ...(frame as object) }
+  const send = (socket: ServerWebSocket<SocketData>, frame: RelayFrame): void => {
+    const outgoing: RelayFrame = { ...frame, v: FRAME_VERSION }
     options.onFrame?.("out", outgoing)
     socket.send(JSON.stringify(outgoing))
   }
@@ -139,7 +140,7 @@ export function createRelay(options: RelayOptions): Relay {
         machine: frame.machine,
         shortSessionId,
         text: frame.text,
-        noticeChars: options.noticeChars,
+        truncated: frame.truncated,
       }),
       blocks: noticeBlocks({
         status: frame.status,
@@ -147,7 +148,7 @@ export function createRelay(options: RelayOptions): Relay {
         cwd: frame.cwd,
         shortSessionId,
         text: frame.text,
-        noticeChars: options.noticeChars,
+        truncated: frame.truncated,
       }),
     })
     log("post", {
@@ -156,7 +157,7 @@ export function createRelay(options: RelayOptions): Relay {
       channel: posted.channel,
       ts: posted.ts,
       status: frame.status,
-      noticeChars: options.noticeChars,
+      truncated: frame.truncated,
     })
   }
 
@@ -216,8 +217,7 @@ export function createRelay(options: RelayOptions): Relay {
         await handleSettled(frame)
         return
       case "pong":
-        if (frame.instanceId === undefined) return
-        await store.touchPresence(socket.data.instanceId ?? "", now())
+        if (socket.data.instanceId) await store.touchPresence(socket.data.instanceId, now())
         return
     }
   }

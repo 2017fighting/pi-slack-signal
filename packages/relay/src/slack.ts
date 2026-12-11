@@ -18,10 +18,8 @@ export interface SlackSurface {
 /** Slack's own cap on a `section` block's text; longer text is cut, not rejected. */
 export const SLACK_SECTION_LIMIT = 3000
 
-/** Where the relay cut the assistant text, so the reader knows nothing was lost silently. */
-export function truncationMarker(limit: number): string {
-  return `_… truncated at ${limit} characters_`
-}
+/** Where the plugin cut the assistant text, so the reader knows nothing was lost silently. */
+export const TRUNCATED = "_… truncated at PISIG_NOTICE_CHARS_"
 
 /**
  * The notice's blocks. The status, the machine, the cwd and the short session
@@ -33,9 +31,9 @@ export function noticeBlocks(input: {
   cwd: string
   shortSessionId: string
   text: string
-  noticeChars: number
+  truncated: boolean
 }): unknown[] {
-  const { body, truncated } = truncate(input.text, input.noticeChars)
+  const body = clamp(input.text)
   const status = input.status === "completed" ? "completed" : "aborted"
   const blocks: unknown[] = [
     {
@@ -50,8 +48,8 @@ export function noticeBlocks(input: {
   if (body.length > 0) {
     blocks.push({ type: "section", text: { type: "mrkdwn", text: body } })
   }
-  if (truncated) {
-    blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: truncationMarker(input.noticeChars) }] })
+  if (input.truncated) {
+    blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: TRUNCATED }] })
   }
   return blocks
 }
@@ -62,14 +60,22 @@ export function noticeText(input: {
   machine: string
   shortSessionId: string
   text: string
-  noticeChars: number
+  truncated: boolean
 }): string {
-  const { body } = truncate(input.text, input.noticeChars)
-  return [`pi run ${input.status} · ${input.machine} · ${input.shortSessionId}`, body].filter(Boolean).join("\n\n")
+  return [
+    `pi run ${input.status} · ${input.machine} · ${input.shortSessionId}`,
+    clamp(input.text),
+    input.truncated ? TRUNCATED : "",
+  ]
+    .filter(Boolean)
+    .join("\n\n")
 }
 
-function truncate(text: string, limit: number): { body: string; truncated: boolean } {
-  const cap = Math.max(0, Math.min(limit, SLACK_SECTION_LIMIT))
-  if (text.length <= cap) return { body: text, truncated: false }
-  return { body: text.slice(0, cap), truncated: true }
+/**
+ * Slack rejects a section over its own cap whatever the plugin allows, so the
+ * relay clamps as a defence: a misconfigured `PISIG_NOTICE_CHARS` costs the
+ * tail of one message, never the whole notice.
+ */
+function clamp(text: string): string {
+  return text.length <= SLACK_SECTION_LIMIT ? text : text.slice(0, SLACK_SECTION_LIMIT)
 }

@@ -59,7 +59,7 @@ export function machineName(env: Environment = process.env): string {
   return configured && configured.length > 0 ? configured : hostname()
 }
 
-/** The cap on what a notice carries, and a default when the variable is unset. */
+/** The cap on a notice's text, and the default when the variable is unset. */
 export function noticeChars(env: Environment = process.env): number {
   const raw = env.PISIG_NOTICE_CHARS?.trim()
   if (!raw) return DEFAULT_NOTICE_CHARS

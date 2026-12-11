@@ -11,7 +11,13 @@
     "skipLibCheck": true,
     "verbatimModuleSyntax": true,
     "allowImportingTsExtensions": true,
-    "resolveJsonModule": true
+    "resolveJsonModule": true,
+    "paths": {
+      "@pi-slack-signal/core": ["./packages/core/src/index.ts"],
+      "@pi-slack-signal/protocol": ["./packages/protocol/src/index.ts"],
+      "@pi-slack-signal/relay": ["./packages/relay/src/index.ts"],
+      "@pi-slack-signal/extension": ["./packages/extension/src/index.ts"]
+    }
   },
-  "include": ["packages/*/src/**/*.ts", "packages/*/test/**/*.ts", "test/**/*.ts"]
+  "include": ["packages/*/src/**/*.ts", "test/**/*.ts"]
 }

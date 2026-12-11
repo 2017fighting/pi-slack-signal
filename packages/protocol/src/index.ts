@@ -53,8 +53,10 @@ export interface SettledFrame extends FrameBase {
   machine: string
   cwd: string
   status: SettledStatus
-  /** The run's last assistant text, verbatim. The relay owns the Slack-side limit. */
+  /** The run's last assistant text, already capped at PISIG_NOTICE_CHARS by the plugin. */
   text: string
+  /** Whether `text` is a prefix of the run's text, so the relay can say so. */
+  truncated: boolean
   settledAt: number
 }
 
@@ -113,7 +115,8 @@ export function decodePluginFrame(raw: string): PluginFrame | undefined {
       if (!isString(parsed.instanceId) || !isString(parsed.noticeId)) return undefined
       if (!isString(parsed.sessionId) || !isString(parsed.machine) || !isString(parsed.cwd)) return undefined
       if (parsed.status !== "completed" && parsed.status !== "aborted") return undefined
-      if (!isString(parsed.text) || typeof parsed.settledAt !== "number") return undefined
+      if (!isString(parsed.text) || typeof parsed.truncated !== "boolean") return undefined
+      if (typeof parsed.settledAt !== "number") return undefined
       return parsed as unknown as SettledFrame
     case "pong":
       return parsed as unknown as PongFrame

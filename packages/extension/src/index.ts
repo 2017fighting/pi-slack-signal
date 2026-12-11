@@ -11,4 +11,4 @@ export default function piSlackSignal(pi: ExtensionAPI): void {
 }
 
 export { createSignal } from "./signal.ts"
-export { readConfig, noticeChars, DEFAULT_NOTICE_CHARS } from "./config.ts"
+export { readConfig } from "./config.ts"

@@ -216,7 +216,9 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
       machine,
       cwd: ctx.cwd,
       status: notice.status,
-      text: truncateText(notice.text, noticeChars(env)),
+      // Cut here, where PISIG_NOTICE_CHARS is configured, and say that it was
+      // cut: the message builder renders the marker without re-deriving it.
+      ...cut(notice.text, noticeChars(env)),
       settledAt: now(),
     }
     send(frame)
@@ -255,8 +257,8 @@ function textOf(content: unknown): string {
   return parts.join("\n")
 }
 
-function truncateText(text: string, limit: number): string {
-  return text.length <= limit ? text : text.slice(0, limit)
+export function cut(text: string, limit: number): { text: string; truncated: boolean } {
+  return text.length <= limit ? { text, truncated: false } : { text: text.slice(0, limit), truncated: true }
 }
 
 function record(logger: Logger, env: Environment, state: Omit<Parameters<typeof writeState>[0], "updatedAt">): void {

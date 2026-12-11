@@ -15,7 +15,6 @@ export const TEST_USER = "U0ALLOWLIST"
 export interface HarnessOptions {
   /** Only these are set; everything else falls back to the defaults below. */
   env?: Record<string, string | undefined>
-  noticeChars?: number
   heartbeatMs?: number
   cwd?: string
   sessionId?: string
@@ -49,7 +48,8 @@ export interface Harness {
 }
 
 export interface Slack extends SlackSurface {
-  posts: SlackPost[]
+  /** Every post the relay made, with the ts Slack answered with. */
+  posts: Array<SlackPost & { ts: string }>
   opens: string[]
 }
 
@@ -69,7 +69,6 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
     port: 0,
     token: TEST_TOKEN,
     allowedUserId: TEST_USER,
-    noticeChars: options.noticeChars ?? 2500,
     store,
     slack,
     onFrame: (direction, frame) => frames.push({ direction, frame }),
@@ -164,7 +163,7 @@ export function fakeSlack(): Slack {
       return { channelId: `D${slack.opens.length}` }
     },
     async postMessage(input) {
-      const post: SlackPost = { ...input, ts: `${slack.posts.length + 1}.000100` }
+      const post = { ...input, ts: `${slack.posts.length + 1}.000100` }
       slack.posts.push(post)
       return { channel: input.channel, ts: post.ts }
     },
