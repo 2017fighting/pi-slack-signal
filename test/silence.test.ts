@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { startHarness, type Harness } from "./harness.ts"
-import { readConfig, socketUrl } from "../packages/extension/src/config.ts"
+import { readConfig, readState, socketUrl, writeState } from "../packages/extension/src/config.ts"
 
 let harness: Harness | undefined
 
@@ -78,4 +78,42 @@ describe("a session that is not a tui", () => {
       expect(harness.store.getPresence("anything")).resolves.toBeUndefined()
     })
   }
+})
+
+describe("the record a status command reads", () => {
+  test("keeps one state object, not a growing log", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pisig-state-"))
+    const statePath = join(dir, "state.json")
+    try {
+      harness = await startHarness({ env: { PISIG_STATE_FILE: statePath } })
+      harness.startSession("tui")
+      await harness.waitForConnect()
+
+      const state = readState({ PISIG_STATE_FILE: statePath })
+      expect(state?.configured).toBe(true)
+      expect(state?.instanceId).toBe(harness.signal().instanceId)
+      expect(state?.sessionId).toBe(harness.sessionId)
+
+      // Writing again replaces the record instead of appending to it.
+      writeState({ configured: true, reason: "second", updatedAt: new Date(0).toISOString() }, { PISIG_STATE_FILE: statePath })
+      const lines = readFileSync(statePath, "utf8").split("\n").filter((line) => line.trim().length > 0)
+      expect(lines).toHaveLength(1)
+      expect(readState({ PISIG_STATE_FILE: statePath })?.reason).toBe("second")
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("the unconfigured reason is readable from that same record", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pisig-state-"))
+    const statePath = join(dir, "state.json")
+    try {
+      harness = await startHarness({ env: { PISIG_STATE_FILE: statePath, PISIG_URL: undefined, PISIG_TOKEN: undefined } })
+      const state = readState({ PISIG_STATE_FILE: statePath })
+      expect(state?.configured).toBe(false)
+      expect(state?.reason).toContain("PISIG_URL")
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

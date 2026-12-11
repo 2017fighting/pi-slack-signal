@@ -1,5 +1,5 @@
 import { hostname } from "node:os"
-import { appendFileSync, mkdirSync } from "node:fs"
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname } from "node:path"
 import { createLogger, type LogLevel, type LogLine } from "@pi-slack-signal/core"
 
@@ -100,9 +100,21 @@ export function writeState(state: SignalState, env: Environment = process.env): 
   const path = stateFile(env)
   try {
     mkdirSync(dirname(path), { recursive: true })
-    appendFileSync(path, `${JSON.stringify(state)}\n`)
+    // The file is the current state, not a history: a status command reads one
+    // object, so the last write wins.
+    writeFileSync(path, `${JSON.stringify(state)}\n`)
   } catch {
     // A status file that cannot be written must never take a session down.
+  }
+}
+
+/** The record a status command reads, or `undefined` before any session started. */
+export function readState(env: Environment = process.env): SignalState | undefined {
+  try {
+    const raw = readFileSync(stateFile(env), "utf8").trim()
+    return raw ? (JSON.parse(raw) as SignalState) : undefined
+  } catch {
+    return undefined
   }
 }
 
