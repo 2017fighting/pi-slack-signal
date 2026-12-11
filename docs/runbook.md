@@ -102,7 +102,7 @@ Did the plugin send a frame, and did the relay try to post it?
 | `slack.failed` | relay | the call gave up; `reason` says `rate_limited`, `transient` or `permanent` |
 
 A `post` line with no DM in Slack means the wrong DM: the relay opens the conversation with
-`PISIG_ALLOWED_USER` and remembers it under `pisig:dm:<userId>`.
+`SLACK_USER_ID` and remembers it under `pisig:dm:<userId>`.
 
 ```sh
 redis-cli -u "$VALKEY_URL" -n 4 get "pisig:dm:<userId>"
@@ -149,3 +149,26 @@ with `[redacted]` wherever it would otherwise appear.
 jq -c 'select(.event|test("ask|post|reply|revoked|stale|failed"))' \
   ~/.pi/agent/pi-slack-signal.log
 ```
+
+## The relay container does not start
+
+A container that exits before `relay.listening` never wrote a log line. Its stderr has one
+sentence, and it is the whole diagnosis:
+
+| stderr | Meaning | Next |
+| --- | --- | --- |
+| `<NAME> is required` | that variable was empty or unset | add the secret named; the five are `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`, `SLACK_USER_ID`, `PISIG_TOKEN`, `VALKEY_URL` |
+
+Once it listens, the probe and the logs answer separately, which is the point:
+
+| What you see | Line | Meaning |
+| --- | --- | --- |
+| `/healthz` → `200`, no DM ever arrives | `slack.socket_mode` | the app token was accepted; the fault is after the socket |
+| `/healthz` → `503`, `"valkey": "down"` | none; the probe is the signal | `VALKEY_URL` is wrong or Valkey is unreachable — the *only* thing that makes a relay unhealthy |
+| `/healthz` → `200`, no `slack.*` line | `slack.socket_mode_failed` with `reason: "invalid_auth"` | `SLACK_APP_TOKEN` is wrong; regenerate it with `connections:write` |
+| `slack.socket_mode_failed` with a transport reason | `reason` names `ECONNREFUSED`, `ENOTFOUND`, … | the pod has no egress to Slack; that is a network policy, not a token |
+| pod restarts in a loop | `relay.listening` repeats | the runtime is killing it: check the probe path is `/healthz` on `PORT`, and that the root filesystem is read-only and writable nowhere |
+
+A relay whose Slack token is bad keeps answering `/healthz`. That is deliberate: a Slack
+outage must not look like a dead process, so the platform restarts it for a store failure and
+for nothing else.

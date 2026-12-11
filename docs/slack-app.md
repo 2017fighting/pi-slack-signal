@@ -21,7 +21,7 @@ arrive is in [runbook.md](runbook.md).
 
 ## Manifest
 
-Replace `PISIG_ALLOWED_USER` with the one Slack member id that may answer. That id is the
+Replace `SLACK_USER_ID` with the one Slack member id that may answer. That id is the
 whole inbound authorization model: every other sender is ignored before any Slack call.
 
 ```yaml
