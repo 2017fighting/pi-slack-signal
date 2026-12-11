@@ -183,6 +183,8 @@ export interface Harness {
   advanceStoreClock(ms: number): void
   /** Query the relay's `/healthz` endpoint directly. */
   health(): Promise<{ status: number; body: Record<string, unknown> }>
+  /** Wait until `/healthz` counts this many live instances. */
+  waitForInstances(count: number): Promise<void>
   waitForPosts(count: number): Promise<void>
   waitForUpdates(count: number): Promise<void>
   waitForEphemerals(count: number): Promise<void>
@@ -231,9 +233,9 @@ export interface Slack extends SlackSurface {
   pauseNextPost(): PausedCall
   /**
    * Make the next `postMessage` calls fail the way Slack's API does: a rate
-   * limit (`retryAfterMs`) or a transient 5xx when it is omitted.
+   * limit (`retryAfterMs`), a custom Slack error (`error`), or a transient 5xx.
    */
-  failNextPost(options: { times?: number; retryAfterMs?: number }): void
+  failNextPost(options: { times?: number; retryAfterMs?: number; error?: unknown }): void
   /** How many `postMessage` calls have been attempted, failures included. */
   readonly postAttempts: number
 }
@@ -415,6 +417,16 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
     advanceStoreClock: (ms) => {
       storeNow += ms
     },
+    waitForInstances: async (count) => {
+      const deadline = Date.now() + 3000
+      while (Date.now() < deadline) {
+        const response = await fetch(new URL("/healthz", relay.url.replace(/^ws/, "http")))
+        const body = (await response.json()) as { instances?: number }
+        if (body.instances === count) return
+        await Bun.sleep(20)
+      }
+      throw new Error(`timed out waiting for ${count} live instance(s)`)
+    },
     health: async () => {
       const response = await fetch(new URL("/healthz", relay.url.replace(/^ws/, "http")))
       return { status: response.status, body: (await response.json()) as Record<string, unknown> }
@@ -508,6 +520,7 @@ export function fakeSlack(): Slack {
   let pendingPause: { markStarted: () => void; gate: Promise<void> } | undefined
   let failPosts = 0
   let failRetryAfterMs: number | undefined
+  let failError: unknown
   let postAttempts = 0
   const slack: Slack = {
     posts: [],
@@ -515,9 +528,10 @@ export function fakeSlack(): Slack {
     updates: [],
     modals: [],
     ephemerals: [],
-    failNextPost({ times = 1, retryAfterMs } = {}) {
+    failNextPost({ times = 1, retryAfterMs, error } = {}) {
       failPosts = times
       failRetryAfterMs = retryAfterMs
+      failError = error
     },
     get postAttempts() {
       return postAttempts
@@ -542,6 +556,9 @@ export function fakeSlack(): Slack {
       postAttempts += 1
       if (failPosts > 0) {
         failPosts -= 1
+        if (failError !== undefined) {
+          throw failError
+        }
         if (failRetryAfterMs !== undefined) {
           throw Object.assign(new Error("An API error occurred: ratelimited"), {
             code: "ratelimited",
