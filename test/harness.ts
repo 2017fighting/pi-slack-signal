@@ -86,6 +86,8 @@ export interface Harness {
   waitForConnect(): Promise<void>
   /** Cut every live plugin socket, the way a dropped connection would. */
   dropConnections(): void
+  /** Stop the relay and start a fresh one on the same port sharing the same store. */
+  restartRelay(): Promise<void>
   waitForPosts(count: number): Promise<void>
   waitForUpdates(count: number): Promise<void>
   waitForEphemerals(count: number): Promise<void>
@@ -116,21 +118,26 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
   const frames: Array<{ direction: "in" | "out"; frame: { v: number; type: string } }> = []
   const slack = fakeSlack()
 
-  const relay = createRelay({
-    port: 0,
-    token: TEST_TOKEN,
-    allowedUserId: TEST_USER,
-    store,
-    slack,
-    heartbeatMs: options.relayHeartbeatMs ?? 15_000,
-    staleAfterMs: options.staleAfterMs,
-    onFrame: (direction, frame) => frames.push({ direction, frame }),
-    logger: createLogger({
-      source: "relay",
-      secrets: [TEST_TOKEN],
-      sink: { write: (line) => logLines.push(line) },
-    }),
+  const relayLogger = createLogger({
+    source: "relay",
+    secrets: [TEST_TOKEN],
+    sink: { write: (line) => logLines.push(line) },
   })
+
+  const makeRelay = (port: number): Relay =>
+    createRelay({
+      port,
+      token: TEST_TOKEN,
+      allowedUserId: TEST_USER,
+      store,
+      slack,
+      heartbeatMs: options.relayHeartbeatMs ?? 15_000,
+      staleAfterMs: options.staleAfterMs,
+      onFrame: (direction, frame) => frames.push({ direction, frame }),
+      logger: relayLogger,
+    })
+
+  let relay = makeRelay(0)
   await relay.ready()
 
   const host = fakePiHost({ cwd, sessionId })
@@ -161,7 +168,9 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
   const harness: Harness = {
     slack,
     store,
-    relay,
+    get relay() {
+      return relay
+    },
     logLines,
     frames,
     emittedAnswers: host.emittedAnswers,
@@ -238,6 +247,18 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
     },
     waitForConnect: () => waitUntil(() => frames.some((f) => f.frame.type === "session"), "the session frame"),
     dropConnections: () => relay.dropConnections(),
+    restartRelay: async () => {
+      const port = Number(new URL(relay.url).port)
+      const sessionsBefore = frames.filter((f) => f.frame.type === "session").length
+      await relay.close()
+      relay = makeRelay(port)
+      await relay.ready()
+      await waitUntil(
+        () => frames.filter((f) => f.frame.type === "session").length > sessionsBefore,
+        "extension to reconnect to restarted relay",
+        5000,
+      )
+    },
     waitForPosts: (count) => waitUntil(() => slack.posts.length >= count, `${count} Slack post(s)`),
     waitForUpdates: (count) => waitUntil(() => slack.updates.length >= count, `${count} Slack update(s)`),
     waitForEphemerals: (count) => waitUntil(() => slack.ephemerals.length >= count, `${count} Slack ephemeral(s)`),

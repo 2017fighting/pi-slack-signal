@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { flatBlocks, startHarness, type AskPromptQuestion, type Harness } from "./harness.ts"
+import { delayMs } from "../packages/extension/src/config.ts"
+import { flatBlocks, startHarness, TEST_TOKEN, type AskPromptQuestion, type Harness } from "./harness.ts"
 
 let harness: Harness | undefined
 
@@ -384,5 +385,132 @@ describe("submitting an answer from the modal", () => {
     expect(staleClick.acked).toBe(true)
     expect(harness.slack.modals).toHaveLength(1)
     expect(harness.slack.ephemerals).toHaveLength(2)
+  })
+
+  test("a racing second submit that loses with not_found posts an ephemeral note without overwriting Answered in Slack", async () => {
+    harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    harness.openQuestion({ toolCallId: "call-race-1", questions: singleSelectQuestion })
+    await harness.waitForPosts(1)
+    await harness.clickAnswer(0)
+
+    // Fire two modal submissions concurrently before either verdict returns.
+    const [ack1, ack2] = await Promise.all([
+      harness.submitModal({ optionIndex: 0 }),
+      harness.submitModal({ optionIndex: 1 }),
+    ])
+    expect(ack1.acked).toBe(true)
+    expect(ack2.acked).toBe(true)
+
+    await harness.waitForUpdates(1)
+    await harness.waitForEphemerals(1)
+    await Bun.sleep(50)
+
+    // The winning answer stays rendered; the losing not_found does not overwrite it.
+    expect(harness.slack.updates).toHaveLength(1)
+    expect(harness.updateTexts()[0]).toContain("Answered in Slack")
+    expect(harness.updateTexts()[0]).toContain("Postgres.js")
+    expect(harness.slack.ephemerals).toHaveLength(1)
+  })
+})
+
+describe("relay restart and store persistence", () => {
+  test("stores the question-to-message mapping by toolCallId and keeps Answer working across a relay restart", async () => {
+    harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    const handle = harness.openQuestion({ toolCallId: "call-restart-1", questions: singleSelectQuestion })
+    await harness.waitForPosts(1)
+
+    const originalPost = harness.slack.posts[0]!
+    const stored = await harness.store.getQuestion("call-restart-1")
+    expect(stored).toMatchObject({
+      toolCallId: "call-restart-1",
+      channel: originalPost.channel,
+      ts: originalPost.ts,
+      state: "pending",
+    })
+
+    // Restart the relay (fresh instance with empty in-memory maps, same store).
+    await harness.restartRelay()
+
+    // No duplicate post was created by the restart.
+    expect(harness.slack.posts).toHaveLength(1)
+
+    // Clicking the original message's Answer button and submitting still works.
+    const clickAck = await harness.clickAnswer(0, { triggerId: "trig-after-restart" })
+    expect(clickAck.acked).toBe(true)
+    expect(harness.slack.modals).toHaveLength(1)
+
+    const submitAck = await harness.submitModal({ optionIndex: 0 })
+    expect(submitAck.acked).toBe(true)
+    await harness.waitForUpdates(1)
+
+    expect(handle.externalAnswer).toMatchObject({
+      toolCallId: "call-restart-1",
+      answers: [{ questionIndex: 0, optionIndexes: [0] }],
+    })
+    const update = harness.slack.updates[0]!
+    expect(update.channel).toBe(originalPost.channel)
+    expect(update.ts).toBe(originalPost.ts)
+    expect(harness.updateTexts()[0]).toContain("Answered in Slack")
+    expect(harness.updateTexts()[0]).toContain("Postgres.js")
+    expect(findButtons(update.blocks)).toHaveLength(0)
+
+    const updatedRecord = await harness.store.getQuestion("call-restart-1")
+    expect(updatedRecord?.state).toBe("answered-slack")
+  })
+})
+
+describe("delay config and structured transition logs", () => {
+  test("PISIG_DELAY_SECONDS defaults to 30 seconds when unset or invalid", () => {
+    expect(delayMs({})).toBe(30_000)
+    expect(delayMs({ PISIG_DELAY_SECONDS: "-5" })).toBe(30_000)
+    expect(delayMs({ PISIG_DELAY_SECONDS: "not-a-number" })).toBe(30_000)
+    expect(delayMs({ PISIG_DELAY_SECONDS: "0" })).toBe(0)
+    expect(delayMs({ PISIG_DELAY_SECONDS: "12" })).toBe(12_000)
+  })
+
+  test("logs every question transition as structured JSON with no token on either side", async () => {
+    harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.05" } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    // 1. Cancelled before delay
+    const cancelled = harness.openQuestion({ toolCallId: "call-log-cancel", questions: singleSelectQuestion })
+    await Bun.sleep(10)
+    cancelled.closeFromTerminal()
+
+    // 2. Posted after delay, answered, verdict, edited
+    harness.openQuestion({ toolCallId: "call-log-answer", questions: singleSelectQuestion })
+    await harness.waitForPosts(1)
+    await harness.clickAnswer(0)
+    await harness.submitModal({ optionIndex: 0 })
+    await harness.waitForUpdates(1)
+
+    const extLogs = harness.extensionLog()
+    const relayLogs = harness.logLines
+
+    expect(extLogs.map((l) => l.event)).toContain("ask.cancelled")
+    expect(extLogs.map((l) => l.event)).toContain("ask.open")
+    expect(extLogs.map((l) => l.event)).toContain("ask.answer")
+    expect(extLogs.map((l) => l.event)).toContain("ask.verdict")
+
+    expect(relayLogs.map((l) => l.event)).toContain("ask.post")
+    expect(relayLogs.map((l) => l.event)).toContain("ask.answer")
+    expect(relayLogs.map((l) => l.event)).toContain("ask.verdict")
+    expect(relayLogs.map((l) => l.event)).toContain("ask.edit")
+
+    const allLogs = [...extLogs, ...relayLogs]
+    expect(JSON.stringify(allLogs)).not.toContain(TEST_TOKEN)
+    for (const line of allLogs) {
+      expect(typeof line.ts).toBe("string")
+      expect(Number.isNaN(Date.parse(line.ts))).toBe(false)
+      expect(["debug", "info", "warn", "error"]).toContain(line.level)
+      expect(typeof line.event).toBe("string")
+    }
   })
 })
