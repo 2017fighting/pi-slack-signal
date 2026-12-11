@@ -127,4 +127,23 @@ describe("how the final text is cut", () => {
     expect(posted).toContain("https://e")
     expect(posted.toLowerCase()).toContain("truncated")
   })
+
+  test("marks the cut Slack's section limit forces, whatever PISIG_NOTICE_CHARS allows", async () => {
+    // 5000 is above Slack's 3000-character section cap, so the plugin keeps the
+    // whole 4000-character answer and the relay is the side that cuts it.
+    harness = await startHarness({ env: { PISIG_NOTICE_CHARS: "5000" } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+
+    await harness.settle({ text: "z".repeat(4000) })
+    await harness.waitForPosts(1)
+
+    const blocks = harness.slack.posts[0]!.blocks as Array<{ text?: { text?: string } }>
+    const body = blocks[1]!.text!.text!
+    // Slack never rejects the message, and the reader is told where the tail went.
+    expect(body.length).toBeLessThanOrEqual(3000)
+    expect(body).toContain("z".repeat(2900))
+    expect(body.toLowerCase()).toContain("truncated")
+    expect(harness.postTexts()[0]!.toLowerCase()).toContain("truncated")
+  })
 })

@@ -64,6 +64,25 @@ describe("a reply in the settled notice's thread", () => {
     expect(harness.logLines.map((line) => line.event)).toContain("reply.accepted")
   })
 
+  test("keeps the truncation marker when Slack's section limit is what cut the notice", async () => {
+    // PISIG_NOTICE_CHARS allows 5000, so only the relay's own 3000-character
+    // clamp cuts this 4000-character answer — on the post and on the edit.
+    harness = await startHarness({ env: { PISIG_NOTICE_CHARS: "5000" } })
+    harness.startSession("tui")
+    await harness.waitForConnect()
+    await harness.settle({ text: "z".repeat(4000) })
+    await harness.waitForPosts(1)
+
+    await harness.replyToMessage("continue")
+    await harness.waitForUpdates(1)
+
+    const blocks = harness.slack.updates[0]!.blocks as Array<{ text?: { text?: string } }>
+    const body = blocks[2]!.text!.text!
+    expect(body.length).toBeLessThanOrEqual(3000)
+    expect(body).toContain("z".repeat(2900))
+    expect(body.toLowerCase()).toContain("truncated")
+  })
+
   test("a second reply to the same notice is refused with an ephemeral note and injects nothing", async () => {
     harness = await startHarness()
     await settleOneRun(harness)
