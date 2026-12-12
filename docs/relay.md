@@ -210,9 +210,8 @@ The workflow runs the test suite first, then refuses anything that is not strict
 `package.json`, so the version `/healthz` reports is the version on the image. To publish
 the same version again, delete the tag and push it again; the image tag is overwritten.
 
-The image is `linux/amd64` only. The first release of a package is private even though the
-repository is public: change its visibility once, under the package's settings, and
-`docker pull` works without logging in.
+The image is `linux/amd64` only. The package is public, like the repository, so
+`docker pull ghcr.io/<owner>/pi-slack-signal:0.1.0` needs no login.
 
 **How a container runs it.** Five variables in, two properties expected of the runtime:
 
