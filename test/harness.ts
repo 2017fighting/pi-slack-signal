@@ -642,7 +642,7 @@ function modalValues(
   answers: ModalAnswerInput[],
 ): Record<string, Record<string, SlackInputValue>> {
   const values: Record<string, Record<string, SlackInputValue>> = {}
-  const choiceBlocks = blocks.filter((b) => b.element?.type === "radio_buttons" || b.element?.type === "check_boxes")
+  const choiceBlocks = blocks.filter((b) => b.element?.type === "radio_buttons" || b.element?.type === "checkboxes")
   const textBlocks = blocks.filter((b) => b.element?.type === "plain_text_input")
 
   choiceBlocks.forEach((block, index) => {
@@ -651,10 +651,10 @@ function modalValues(
     const picked = (answer?.optionIndexes ?? [])
       .map((optionIndex) => block.element?.options?.[optionIndex]?.value)
       .filter((value): value is string => typeof value === "string")
-    if (block.element.type === "check_boxes") {
+    if (block.element.type === "checkboxes") {
       values[block.block_id] = {
         [block.element.action_id]: {
-          type: "check_boxes",
+          type: "checkboxes",
           selected_options: picked.map((value) => ({ value })),
         },
       }

@@ -148,7 +148,7 @@ export const PREVIEW_CHARS = 1600
  */
 function chosenIndexes(state: SlackInputValue | undefined, optionCount: number): number[] {
   const raw =
-    state?.type === "check_boxes"
+    state?.type === "checkboxes"
       ? (state.selected_options ?? []).map((option) => option.value)
       : state?.selected_option?.value !== undefined
         ? [state.selected_option.value]
@@ -500,7 +500,7 @@ export function questionModal(input: { toolCallId: string; questions: AskQuestio
         // The control matches the question: one choice for single-select, many
         // for multi-select. Each option carries its own index as its value, so
         // nothing downstream has to match on a label.
-        type: q.multiSelect ? "check_boxes" : "radio_buttons",
+        type: q.multiSelect ? "checkboxes" : "radio_buttons",
         action_id: CHOICE_ACTION_ID,
         options: q.options.map((opt) => ({
           value: truncatePlain(String(opt.index), SLACK_OPTION_VALUE_LIMIT),

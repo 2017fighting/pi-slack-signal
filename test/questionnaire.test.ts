@@ -354,13 +354,13 @@ describe("the questionnaire modal", () => {
       }>
     }
 
-    const controls = view.blocks.filter((b) => b.element?.type === "radio_buttons" || b.element?.type === "check_boxes")
+    const controls = view.blocks.filter((b) => b.element?.type === "radio_buttons" || b.element?.type === "checkboxes")
     expect(controls).toHaveLength(4)
     expect(controls.map((b) => b.element!.type)).toEqual([
       "radio_buttons",
-      "check_boxes",
+      "checkboxes",
       "radio_buttons",
-      "check_boxes",
+      "checkboxes",
     ])
 
     // Each option carries its short description and its own index as its value.
@@ -436,7 +436,7 @@ describe("answering every question at once", () => {
       blocks: Array<{ block_id?: string; element?: { type?: string } }>
     }
     const controls = view.blocks.filter(
-      (b) => b.element?.type === "radio_buttons" || b.element?.type === "check_boxes",
+      (b) => b.element?.type === "radio_buttons" || b.element?.type === "checkboxes",
     )
     expect(Object.keys(errors)).toEqual([controls[1]!.block_id!])
     expect(Object.values(errors)[0]!.length).toBeGreaterThan(0)
