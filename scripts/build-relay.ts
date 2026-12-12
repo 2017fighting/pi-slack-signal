@@ -6,8 +6,9 @@
  *   bun run scripts/build-relay.ts                                  # host arch, /out/relay
  *   TARGETARCH=arm64 OUT=/out/relay bun run scripts/build-relay.ts  # as buildx calls it
  *
- * Docker passes its platform as `TARGETARCH` (`amd64` or `arm64`), so one
- * Dockerfile builds both members of the multi-arch image.
+ * Docker passes its platform as `TARGETARCH` (`amd64` or `arm64`). The published
+ * image is `linux/amd64`; an `arm64` build works by hand, and Bun cross-compiles
+ * it, so no emulator is needed.
  */
 const arch = process.env.TARGETARCH?.trim() || (process.arch === "arm64" ? "arm64" : "amd64")
 const target = arch === "arm64" ? "bun-linux-arm64" : "bun-linux-x64"

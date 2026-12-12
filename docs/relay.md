@@ -182,24 +182,37 @@ a single binary from `bun.lock`, and a second copies that binary onto
 `gcr.io/distroless/cc-debian12:nonroot`. There is no shell, no package manager and no Node
 or Bun runtime in the final image, so nothing has to be patched there at run time.
 
-The publishing workflow is [`docs/ci/publish-image.workflow.yml`](ci/publish-image.workflow.yml).
-It is a complete Actions workflow that a repository admin installs once as
-`.github/workflows/image.yml`; [publishing the image](ci/README.md) has the one command and
-the reason it is not already in `.github/workflows/`.
+The publishing workflow is [`.github/workflows/image.yml`](../.github/workflows/image.yml).
 
-**Which tag to pin.** A version tag is the only thing that publishes. Pushing `v0.1.0`
-publishes
+**Which tag to pin.** A version tag is the only thing that publishes, and it publishes
+exactly one image tag. Pushing `v0.1.0` publishes
 
 ```
 ghcr.io/<owner>/pi-slack-signal:0.1.0     # pin this
-ghcr.io/<owner>/pi-slack-signal:latest    # for looking around, never for a deployment
 ```
 
-both as one manifest for `linux/amd64` and `linux/arm64`, so one tag runs on a laptop and
-on the homelab node without a second build. A deployment pins the version tag it was
-released as (`0.1.0`), never `latest`: an operator can then say which build is running, and
-a rollback is one tag. The workflow needs no repository secret; it authenticates to `ghcr.io`
-with its own `GITHUB_TOKEN`.
+and nothing else: there is no `latest`, no branch tag and no manual trigger, so the
+registry only ever holds what was released. A deployment pins the version tag it was
+released as (`0.1.0`): an operator can then say which build is running, and a rollback is
+one tag. The workflow needs no repository secret; it authenticates to `ghcr.io` with its
+own `GITHUB_TOKEN`.
+
+**How to release.** Bump `version` in `package.json` and `SERVER_VERSION` in
+`packages/relay/src/relay.ts` to the same version, merge, then push the tag:
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+The workflow runs the test suite first, then refuses anything that is not strict
+`vMAJOR.MINOR.PATCH` (no pre-release suffix) or that does not match `version` in
+`package.json`, so the version `/healthz` reports is the version on the image. To publish
+the same version again, delete the tag and push it again; the image tag is overwritten.
+
+The image is `linux/amd64` only. The first release of a package is private even though the
+repository is public: change its visibility once, under the package's settings, and
+`docker pull` works without logging in.
 
 **How a container runs it.** Five variables in, two properties expected of the runtime:
 
@@ -221,15 +234,13 @@ docker run --rm \
 Building it yourself is the same two commands the workflow runs:
 
 ```sh
-docker buildx build --platform linux/amd64,linux/arm64 -t pi-slack-signal .
+docker buildx build --platform linux/amd64 -t pi-slack-signal .
 ```
 
 The build is reproducible from the lockfile: `bun install --frozen-lockfile` in the build
 stage is what decides which dependencies are compiled in.
 
-**What is not claimed here.** This repository does not publish the image. The workflow
-publishes it when a version tag is pushed to a repository where Actions can write packages;
-nothing in this checkout has run a container, because the build host that produced this
-change has no container runtime. The start contract the image depends on *is* verified
-without one, by `test/image-contract.test.ts`, which builds the same binary with
-`scripts/build-relay.ts` and starts it with only those five variables.
+**What is not claimed here.** The workflow publishes the image when a version tag is
+pushed; nothing in this checkout pushes to a registry. The start contract the image depends
+on *is* verified without a container, by `test/image-contract.test.ts`, which builds the
+same binary with `scripts/build-relay.ts` and starts it with only those five variables.

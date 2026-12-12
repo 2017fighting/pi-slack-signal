@@ -1,0 +1,84 @@
+# Publish the relay image when a version tag is pushed.
+#
+# A version tag is the only thing that publishes, and it publishes exactly one
+# image tag: pushing `v0.1.0` publishes `ghcr.io/<owner>/pi-slack-signal:0.1.0`
+# and nothing else. There is no `latest`, no branch tag and no manual trigger:
+# the registry only ever holds what was released, so a deployment can only pin
+# a named build, and a rollback is one tag.
+#
+# The tag must be strict `vMAJOR.MINOR.PATCH`, with no pre-release suffix, and
+# must match `version` in package.json, so the version `/healthz` reports is the
+# version on the image.
+#
+# This workflow needs no repository secret: it authenticates with the workflow's
+# own `GITHUB_TOKEN`, which has `packages: write` by the permissions below.
+
+name: image
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+  packages: write
+
+# Two tags pushed at once publish one at a time, oldest first.
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the Bun that mise.toml pins
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: $(sed -n 's/^bun = "\(.*\)"$/\1/p' mise.toml)
+
+      - run: bun install --frozen-lockfile
+      - run: bun test
+
+  publish:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check that the tag is a version, and the version in package.json
+        id: version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          if ! grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' <<<"$version"; then
+            echo "::error::'$TAG' is not a release tag (expected vMAJOR.MINOR.PATCH, no pre-release suffix)"
+            exit 1
+          fi
+          declared="$(sed -n 's/^  "version": "\(.*\)",$/\1/p' package.json)"
+          if [ "$version" != "$declared" ]; then
+            echo "::error::tag $TAG does not match version $declared in package.json"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ghcr.io/${{ github.repository }}:${{ steps.version.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

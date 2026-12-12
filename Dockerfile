@@ -2,15 +2,16 @@
 #
 # The relay, in an image that needs nothing but its environment.
 #
-#   docker build --platform linux/arm64,linux/amd64 -t pi-slack-signal .
+#   docker build --platform linux/amd64 -t pi-slack-signal .
 #
 # Two stages: one compiles `packages/relay/src/main.ts` into a single binary from
 # the workspace lockfile, the other carries that binary on distroless. There is
 # no runtime, no package manager and no shell in the final image, so the only
 # writable thing a container needs is `/tmp` — and nothing here writes even that.
 #
-# Build args come from buildx: `TARGETARCH` is the platform being built for, so
-# one Dockerfile produces both members of the multi-arch tag.
+# The workflow publishes `linux/amd64`. The build still honours buildx's
+# `TARGETARCH`, so `--platform linux/arm64` works by hand: Bun cross-compiles,
+# so no emulator is needed.
 
 # --- build -------------------------------------------------------------------
 FROM oven/bun:1.4.4-debian AS build

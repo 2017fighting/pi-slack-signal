@@ -94,22 +94,22 @@ docker run --rm -p 7777:7777 \
   ghcr.io/2017fighting/pi-slack-signal:0.1.0
 ```
 
-[`docs/ci/publish-image.workflow.yml`](docs/ci/publish-image.workflow.yml) publishes it to
-`ghcr.io/2017fighting/pi-slack-signal` when a **version tag** is pushed, as one manifest for
-`linux/amd64` and `linux/arm64`. It is the workflow a repository admin installs once as
-`.github/workflows/image.yml` — see [publishing the image](docs/ci/README.md) for why it is
-not already there and the one command that puts it there:
+[`.github/workflows/image.yml`](.github/workflows/image.yml) publishes it to
+`ghcr.io/2017fighting/pi-slack-signal` when a **version tag** is pushed, for `linux/amd64`.
+It runs the test suite first, and the tag has to be strict `vMAJOR.MINOR.PATCH` and match
+`version` in `package.json`, or nothing is published.
 
 | Tag | Use |
 | --- | --- |
-| `<version>` (`0.1.0`) | **what a deployment pins** — one build, named, so a rollback is one tag |
-| `latest` | for looking around, never for a deployment |
+| `<version>` (`0.1.0`) | **the only tag there is** — what a deployment pins, so a rollback is one tag |
+
+There is no `latest`: the registry only ever holds what was released.
 
 The image is `gcr.io/distroless/cc-debian12:nonroot`: one compiled binary, no shell and no
 package manager, uid `65532`. It writes no file, so `readOnlyRootFilesystem: true` works and
 there is no volume or PVC — every decision lives in Valkey. Socket Mode dials out, so
 nothing from Slack needs a route in. Building it by hand is
-`docker buildx build --platform linux/amd64,linux/arm64 -t pi-slack-signal .`.
+`docker buildx build --platform linux/amd64 -t pi-slack-signal .`.
 
 The build and run details, including what the image does and does not guarantee, are in
 [running the relay](docs/relay.md#the-image).
@@ -149,8 +149,8 @@ gesture: Slack has no way to hand the agent a run without an answer.
 
 - [`docs/`](docs/) — configuring pi, the Slack app, running the relay and the image, and the
   runbook
-- [`Dockerfile`](Dockerfile) and [`docs/ci/`](docs/ci/) — the image and the workflow that
-  publishes it
+- [`Dockerfile`](Dockerfile) and [`.github/workflows/image.yml`](.github/workflows/image.yml)
+  — the image, and the workflow that publishes it on a version tag
 - [`packages/relay`](packages/relay) — the relay; [`packages/extension`](packages/extension)
   — the pi side; `packages/protocol` and `packages/core` are shared
 - [`test/`](test/) — the suite, including
