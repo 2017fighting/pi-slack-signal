@@ -24,6 +24,20 @@ arrive is in [runbook.md](runbook.md).
 Replace `SLACK_USER_ID` with the one Slack member id that may answer. That id is the
 whole inbound authorization model: every other sender is ignored before any Slack call.
 
+It is the HUMAN's member id — your own profile → ⋯ → Copy member ID, with the workspace
+switcher showing the workspace the app is installed to. It is NOT the app's bot user: `auth.test`
+on the bot token answers with a `user_id`, and that id is the bot's, which Slack refuses to
+DM (`cannot_dm_bot`). The relay exits on that at startup rather than running green and
+skipping every notice. The one-call check before writing it anywhere:
+
+```sh
+curl -s -X POST -H "Authorization: Bearer $SLACK_BOT_TOKEN" -H 'Content-Type: application/json' \
+  https://slack.com/api/conversations.open -d '{"users":"<the id>"}'
+```
+
+`ok` and a `D…` channel: right. `cannot_dm_bot`: you copied the bot. `user_not_found`: the id is
+from another workspace.
+
 ```yaml
 display_information:
   name: Pi Slack Signal

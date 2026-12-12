@@ -160,11 +160,15 @@ jq -c 'select(.event|test("ask|post|reply|revoked|stale|failed"))' \
 ## The relay container does not start
 
 A container that exits before `relay.listening` never wrote a log line. Its stderr has one
-sentence, and it is the whole diagnosis:
+sentence, and it is the whole diagnosis. The `slack.dm.refused` rows below are the exception
+in shape only: the relay has listened, logged that line, and exited 1 — so the startup probe
+fails and the LAST LOG LINE is the diagnosis.
 
 | stderr | Meaning | Next |
 | --- | --- | --- |
 | `<NAME> is required` | that variable was empty or unset | add the secret named; the five are `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`, `SLACK_USER_ID`, `PISIG_TOKEN`, `VALKEY_URL` |
+| `slack.dm.refused` with `cannot_dm_bot` | `SLACK_USER_ID` is the app's OWN bot user — the `user_id` `auth.test` returns for the bot token | copy the HUMAN member's id (profile → ⋯ → Copy member ID, workspace switcher showing the right workspace). `conversations.open` with that id answers `ok` and a `D…` channel; that is the one-call check before writing it |
+| `slack.dm.refused` with `user_not_found` | the id is not a member of the workspace this app is installed to | same fix: the id and the app must be from one workspace |
 
 Once it listens, the probe and the logs answer separately, which is the point:
 
