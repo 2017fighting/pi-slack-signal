@@ -35,10 +35,23 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install the Bun that mise.toml pins
+      # setup-bun reads a version from .bun-version, .tool-versions or
+      # package.json, not from mise.toml, so read it out here: one place still
+      # decides which Bun this is, and it is the one the image builds with.
+      - name: Read the Bun version mise.toml pins
+        id: bun
+        run: |
+          version="$(sed -n 's/^bun = "\(.*\)"$/\1/p' mise.toml)"
+          if [ -z "$version" ]; then
+            echo "::error::no bun version found in mise.toml"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install that Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: $(sed -n 's/^bun = "\(.*\)"$/\1/p' mise.toml)
+          bun-version: ${{ steps.bun.outputs.version }}
 
       - run: bun install --frozen-lockfile
       - run: bun test
