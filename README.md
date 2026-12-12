@@ -91,7 +91,7 @@ The relay ships as a container image, and that is the normal way to run it in a 
 ```sh
 docker run --rm -p 7777:7777 \
   -e SLACK_BOT_TOKEN -e SLACK_APP_TOKEN -e SLACK_USER_ID -e PISIG_TOKEN -e VALKEY_URL \
-  ghcr.io/2017fighting/pi-slack-signal:0.1.0
+  ghcr.io/2017fighting/pi-slack-signal:0.1.1
 ```
 
 [`.github/workflows/image.yml`](.github/workflows/image.yml) publishes it to
@@ -101,7 +101,7 @@ It runs the test suite first, and the tag has to be strict `vMAJOR.MINOR.PATCH` 
 
 | Tag | Use |
 | --- | --- |
-| `<version>` (`0.1.0`) | **the only tag there is** — what a deployment pins, so a rollback is one tag |
+| `<version>` (`0.1.1`) | **the only tag there is** — what a deployment pins, so a rollback is one tag |
 
 There is no `latest`: the registry only ever holds what was released.
 

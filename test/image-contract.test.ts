@@ -174,7 +174,7 @@ describe("the image's start contract", () => {
     const body = (await response.json()) as Record<string, unknown>
     expect(response.status).toBe(503)
     expect(body.valkey).toBe("down")
-    expect(body.version).toBe("0.1.0")
+    expect(body.version).toBe("0.1.1")
 
     // A bad Slack app token is Slack's failure, named as such, and the process
     // stays up so a platform restarts it for the right reason and no other.

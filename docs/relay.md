@@ -59,7 +59,7 @@ Slack outage does not look like a dead process, and it answers before the first 
 connects:
 
 ```json
-{ "status": "ok", "version": "0.1.0", "valkey": "ok", "uptimeSeconds": 41, "instances": 1 }
+{ "status": "ok", "version": "0.1.1", "valkey": "ok", "uptimeSeconds": 41, "instances": 1 }
 ```
 
 `200` with `"valkey": "ok"` is healthy. A Valkey that does not answer is `503` with
@@ -195,24 +195,30 @@ or Bun runtime in the final image, so nothing has to be patched there at run tim
 The publishing workflow is [`.github/workflows/image.yml`](../.github/workflows/image.yml).
 
 **Which tag to pin.** A version tag is the only thing that publishes, and it publishes
-exactly one image tag. Pushing `v0.1.0` publishes
+exactly one image tag. Pushing `v0.1.1` publishes
 
 ```
-ghcr.io/<owner>/pi-slack-signal:0.1.0     # pin this
+ghcr.io/<owner>/pi-slack-signal:0.1.1     # pin this
 ```
 
 and nothing else: there is no `latest`, no branch tag and no manual trigger, so the
 registry only ever holds what was released. A deployment pins the version tag it was
-released as (`0.1.0`): an operator can then say which build is running, and a rollback is
+released as (`0.1.1`): an operator can then say which build is running, and a rollback is
 one tag. The workflow needs no repository secret; it authenticates to `ghcr.io` with its
 own `GITHUB_TOKEN`.
 
-**How to release.** Bump `version` in `package.json` and `SERVER_VERSION` in
-`packages/relay/src/relay.ts` to the same version, merge, then push the tag:
+**How to release.** Bump the version, everywhere it is written, to the same value —
+`version` in `package.json`, `SERVER_VERSION` in `packages/relay/src/relay.ts`, and
+`EXTENSION_VERSION` in `packages/extension/src/signal.ts` — and the five test literals
+that pin what `/healthz` and the `hello` frame report (`test/image-contract.test.ts`,
+`test/operations.test.ts`, `test/wire.test.ts`), plus the version string in this page, the README
+and the runbook's sample output. `rg -n '<old version>'` over the tree is the check that
+none was missed: the tests fail on the three code sites, nothing fails on a stale doc.
+Merge, then push the tag:
 
 ```sh
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.1.1
+git push origin v0.1.1
 ```
 
 The workflow runs the test suite first, then refuses anything that is not strict
@@ -221,7 +227,7 @@ The workflow runs the test suite first, then refuses anything that is not strict
 the same version again, delete the tag and push it again; the image tag is overwritten.
 
 The image is `linux/amd64` only. The package is public, like the repository, so
-`docker pull ghcr.io/<owner>/pi-slack-signal:0.1.0` needs no login.
+`docker pull ghcr.io/<owner>/pi-slack-signal:0.1.1` needs no login.
 
 **How a container runs it.** Five variables in, two properties expected of the runtime:
 
@@ -229,7 +235,7 @@ The image is `linux/amd64` only. The package is public, like the repository, so
 docker run --rm \
   -e SLACK_BOT_TOKEN -e SLACK_APP_TOKEN -e SLACK_USER_ID -e PISIG_TOKEN -e VALKEY_URL \
   -p 7777:7777 \
-  ghcr.io/<owner>/pi-slack-signal:0.1.0
+  ghcr.io/<owner>/pi-slack-signal:0.1.1
 ```
 
 - `readOnlyRootFilesystem: true` works: the process writes no file. Its only state is in

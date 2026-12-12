@@ -225,7 +225,7 @@ describe("frame decoders", () => {
       type: "hello.ok",
       instanceId: "inst-1",
       heartbeatMs: 15_000,
-      serverVersion: "0.1.0",
+      serverVersion: "0.1.1",
     }
 
     const { serverVersion: _omitted, ...missingServerVersion } = valid
@@ -241,7 +241,7 @@ describe("frame decoders", () => {
       type: "hello.ok",
       instanceId: "inst-1",
       heartbeatMs: 15_000,
-      serverVersion: "0.1.0",
+      serverVersion: "0.1.1",
     })
   })
 })

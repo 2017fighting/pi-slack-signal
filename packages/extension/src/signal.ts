@@ -46,7 +46,7 @@ const VERDICT_CODES = new Set<AskVerdictCode>(["not_found", "invalid_payload", "
 export const DEFAULT_RESULT_WAIT_MS = 2_000
 
 /** What `/signal:status` names, so a report can be matched to a build. */
-export const EXTENSION_VERSION = "0.1.0"
+export const EXTENSION_VERSION = "0.1.1"
 
 /** One questionnaire waiting for its delay timer or already mirrored to the relay. */
 interface PendingAsk {
