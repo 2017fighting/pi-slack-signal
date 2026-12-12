@@ -456,7 +456,15 @@ function packQuestion(lines: string[], limit: number): string[][] {
     if (unit.length > 1) push()
   }
   push()
+  // A blank line only separates what is around it; it never opens or closes a
+  // section, because Slack refuses a section whose text is empty.
   return blocks
+    .map((block) => {
+      while (block.length > 0 && block[0]!.trim() === "") block.shift()
+      while (block.length > 0 && block[block.length - 1]!.trim() === "") block.pop()
+      return block
+    })
+    .filter((block) => block.length > 0)
 }
 
 /** One text line as the one or more strings that each fit inside `limit`, cut at spaces where it can. */

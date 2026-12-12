@@ -270,6 +270,14 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
     sink: { write: (line) => logLines.push(line) },
   })
 
+  /** Every Slack call the relay gave up on, for a wait that times out because Slack refused something. */
+  const slackRefusals = (): string => {
+    const refused = logLines.filter((line) => line.event === "slack.failed")
+    if (refused.length === 0) return ""
+    const reasons = refused.map((line) => `${line.action}: ${String(line.error)}`).join("; ")
+    return `the relay logged ${refused.length} slack.failed: ${reasons}`
+  }
+
   const makeRelay = (port: number): Relay =>
     createRelay({
       port,
@@ -453,9 +461,12 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
       const response = await fetch(new URL("/healthz", relay.url.replace(/^ws/, "http")))
       return { status: response.status, body: (await response.json()) as Record<string, unknown> }
     },
-    waitForPosts: (count) => waitUntil(() => slack.posts.length >= count, `${count} Slack post(s)`),
-    waitForUpdates: (count) => waitUntil(() => slack.updates.length >= count, `${count} Slack update(s)`),
-    waitForEphemerals: (count) => waitUntil(() => slack.ephemerals.length >= count, `${count} Slack ephemeral(s)`),
+    waitForPosts: (count) =>
+      waitUntil(() => slack.posts.length >= count, `${count} Slack post(s)`, 3000, slackRefusals),
+    waitForUpdates: (count) =>
+      waitUntil(() => slack.updates.length >= count, `${count} Slack update(s)`, 3000, slackRefusals),
+    waitForEphemerals: (count) =>
+      waitUntil(() => slack.ephemerals.length >= count, `${count} Slack ephemeral(s)`, 3000, slackRefusals),
     postTexts: () => slack.posts.map((post) => [post.text, ...flatBlocks(post.blocks)].join("\n")),
     updateTexts: () => slack.updates.map((upd) => [upd.text, ...flatBlocks(upd.blocks)].join("\n")),
     extensionLog: () => readLog(logFile),
@@ -509,13 +520,20 @@ function readLog(path: string): LogLine[] {
   }
 }
 
-export async function waitUntil(predicate: () => boolean, what: string, timeoutMs = 3000): Promise<void> {
+export async function waitUntil(
+  predicate: () => boolean,
+  what: string,
+  timeoutMs = 3000,
+  /** Why it may never arrive, read when the wait is over, so the error names the cause. */
+  explain?: () => string,
+): Promise<void> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     if (predicate()) return
     await Bun.sleep(10)
   }
-  throw new Error(`timed out waiting for ${what}`)
+  const reason = explain?.()
+  throw new Error(`timed out waiting for ${what}${reason ? `\n${reason}` : ""}`)
 }
 
 function findButton(blocks: unknown): { action_id: string; value: string } | undefined {
@@ -536,6 +554,33 @@ function findButton(blocks: unknown): { action_id: string; value: string } | und
     if (found) return found
   }
   return undefined
+}
+
+/**
+ * The Block Kit checks the real API runs before it stores anything, so a
+ * message Slack would refuse fails the test at the call instead of in
+ * production: a `section` whose text is empty (`invalid_blocks`), and — in a
+ * modal — an `input` element type Slack does not know (`invalid_arguments`).
+ */
+function assertSlackAcceptsBlocks(action: string, blocks: unknown, modal = false): void {
+  for (const [index, block] of (blocks as Array<Record<string, unknown>>).entries()) {
+    const text = (block?.text as { text?: unknown } | undefined)?.text
+    if (block?.type === "section" && (typeof text !== "string" || text.trim().length === 0)) {
+      throw Object.assign(
+        new Error(`An API error occurred: invalid_blocks (blocks/${index}/text/text: must be more than 0 characters)`),
+        { code: "invalid_blocks", status: 400 },
+      )
+    }
+    if (!modal) continue
+    const supported: readonly string[] = ["radio_buttons", "checkboxes", "plain_text_input"]
+    const elementType = (block?.element as { type?: unknown } | undefined)?.type
+    if (typeof elementType !== "string" || !supported.includes(elementType)) {
+      throw Object.assign(
+        new Error(`An API error occurred: invalid_arguments (unsupported type: ${elementType} in blocks/${index}/element/type)`),
+        { code: "invalid_arguments", status: 400 },
+      )
+    }
+  }
 }
 
 export function fakeSlack(): Slack {
@@ -595,15 +640,18 @@ export function fakeSlack(): Slack {
         pause.markStarted()
         await pause.gate
       }
+      assertSlackAcceptsBlocks("postMessage", input.blocks)
       const post = { ...input, ts: `${slack.posts.length + 1}.000100` }
       slack.posts.push(post)
       return { channel: input.channel, ts: post.ts }
     },
     async updateMessage(input) {
+      assertSlackAcceptsBlocks("updateMessage", input.blocks)
       slack.updates.push(input)
       return { channel: input.channel, ts: input.ts }
     },
     async openModal(input) {
+      assertSlackAcceptsBlocks("openModal", input.view.blocks, true)
       slack.modals.push(input)
     },
     async postEphemeral(input) {
