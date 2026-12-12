@@ -661,7 +661,10 @@ export function createSignal(pi: ExtensionAPI, options: SignalOptions = {}): Sig
           sessionId,
           toolCallId: entry.toolCallId,
           delayMs: delay,
-          previews: entry.questions.reduce(
+          // Counted on what was sent, where the joined bodies live: the prompt
+          // event's questions say only `hasPreview`, so counting those always
+          // reads zero and says nothing about whether a preview travelled.
+          previews: entry.sent!.reduce(
             (count, q) => count + q.options.filter((opt) => opt.preview !== undefined).length,
             0,
           ),

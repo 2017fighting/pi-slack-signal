@@ -193,65 +193,138 @@ describe("a full questionnaire in one message", () => {
 })
 
 describe("previews", () => {
-  test("renders a preview as a fenced code block under its question, joined by toolCallId and option index", async () => {
+  /** The modal as the relay last opened or updated it, with the ids Slack gave it. */
+  function currentView(): {
+    id: string
+    hash: string
+    blocks: Array<{
+      type?: string
+      block_id?: string
+      text?: { text?: string }
+      element?: {
+        type?: string
+        initial_option?: { value: string }
+        options?: Array<{ value: string }>
+      }
+    }>
+  } {
+    const open = harness?.slack.modals.at(-1)
+    if (!open) throw new Error("no open modal")
+    return open.view as never
+  }
+
+  /** The text of a block in the open modal, by its block id. */
+  function blockText(view: ReturnType<typeof currentView>, blockId: string): string | undefined {
+    return view.blocks.find((b) => b.block_id === blockId)?.text?.text
+  }
+
+  /** Start a harness with the four-question questionnaire posted, or return the one already running. */
+  /** Start a harness and post the four-question questionnaire; it is what the caller then drives. */
+  async function openFour(toolCallId: string): Promise<Harness> {
     harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" } })
     harness.startSession("tui")
     await harness.waitForConnect()
-
-    harness.openQuestion({ toolCallId: "call-preview-1", questions: fourQuestions })
+    harness.openQuestion({ toolCallId, questions: fourQuestions })
     await harness.waitForPosts(1)
+    return harness
+  }
 
+  test("the message carries the questions and descriptions but no preview, and the preview still travels on the wire", async () => {
+    const h = await openFour("call-preview-1")
+
+    const text = allText(h.slack.posts[0]!.blocks)
+    // Every question and every option is there, in the order it was authored.
+    for (const q of fourQuestions) {
+      expect(text).toContain(q.question)
+      for (const opt of q.options) expect(text).toContain(opt.label)
+    }
+    expect(sectionTexts(h.slack.posts[0]!.blocks).join("\n").indexOf("How should the operator run the relay?")).toBeGreaterThan(
+      sectionTexts(h.slack.posts[0]!.blocks).join("\n").indexOf("Which features do you want enabled?"),
+    )
+    // The preview is not: it follows the selection inside the modal instead.
     const body = REAL_PREVIEW.replace(/^```[^\n]*\n/, "").replace(/```$/, "").trim()
-    const text = allText(harness.slack.posts[0]!.blocks)
-    expect(text).toContain("```")
-    expect(text).toContain(body)
+    expect(text).not.toContain(body)
+    expect(text).not.toContain("preview available in the terminal")
 
-    // The fenced block sits after its question and before the next one.
-    const full = sectionTexts(harness.slack.posts[0]!.blocks).join("\n")
-    const questionAt = full.indexOf("How should the operator run the relay?")
-    const previewAt = full.indexOf(body)
-    const nextAt = full.indexOf("Which hosts get the bridge first?")
-    expect(questionAt).toBeGreaterThanOrEqual(0)
-    expect(previewAt).toBeGreaterThan(questionAt)
-    expect(nextAt).toBeGreaterThan(previewAt)
-
-    // The joined preview travels on the wire inside ask.open, which carries it
-    // at the bumped version rather than as a frame of its own.
-    const openFrame = harness.frames.find((f) => f.frame.type === "ask.open")!.frame as unknown as {
+    // The joined preview still travels on the wire inside ask.open, which is
+    // where the relay reads it when the modal asks for it.
+    const openFrame = h.frames.find((f) => f.frame.type === "ask.open")!.frame as unknown as {
       v: number
       questions: Array<{ options: Array<{ preview?: string; hasPreview: boolean }> }>
     }
-    // The shape only grows: a preview rides on the frame version current when it
-    // was introduced, or any later one.
     expect(openFrame.v).toBeGreaterThanOrEqual(2)
     expect(openFrame.questions[2]!.options[0]!.preview).toBe(REAL_PREVIEW)
     expect(openFrame.questions[0]!.options[0]!.preview).toBeUndefined()
   })
 
-  test("renders `preview available in the terminal` when the join fails, and the message still answers", async () => {
-    harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" } })
-    harness.startSession("tui")
-    await harness.waitForConnect()
+  test("the modal opens with a hint where a single-select question's preview will appear, and none for multi-select", async () => {
+    const h = await openFour("call-controls-preview-1")
+    await h.clickAnswer(0)
 
-    // The prompt event arrives with no `tool_call` to join against.
-    const handle = harness.openQuestion({ toolCallId: "call-nojoin-1", questions: fourQuestions, withToolCall: false })
-    await harness.waitForPosts(1)
-
-    const text = allText(harness.slack.posts[0]!.blocks)
-    expect(text).toContain("preview available in the terminal")
-    // The questionnaire is still whole and answerable.
-    expect(text).toContain("Which database driver should we use?")
-    for (const section of sectionTexts(harness.slack.posts[0]!.blocks)) {
-      expect(section.length).toBeLessThanOrEqual(SLACK_SECTION_LIMIT)
-    }
-
-    await harness.clickAnswer(0)
-    await harness.submitModal({ answers: [{ optionIndexes: [0] }, { optionIndexes: [0, 1] }, { optionIndexes: [1] }, { optionIndexes: [0] }] })
-    await harness.waitForUpdates(1)
-    expect(handle.externalAnswer).toMatchObject({ toolCallId: "call-nojoin-1" })
+    const view = currentView()
+    // Only the one question that has a preview anywhere gets a preview section.
+    const previewIds = view.blocks.filter((b) => b.type === "section").map((b) => b.block_id)
+    expect(previewIds).toEqual(["q_2_preview"])
+    expect(blockText(view, "q_2_preview")).toContain("Select an option to see its preview")
+    // Nothing is selected yet, so no control opens on an option.
+    for (const b of view.blocks) expect(b.element?.initial_option).toBeUndefined()
   })
 
-  test("cuts a preview at the measured budget with a visible marker", async () => {
+  test("selecting an option replaces the preview with that option's, and switching replaces it again", async () => {
+    const h = await openFour("call-preview-2")
+    await h.clickAnswer(0)
+    const opened = currentView()
+
+    await h.selectOption(2, 0)
+    expect(h.slack.modalUpdates).toHaveLength(1)
+    const afterFirst = currentView()
+    // The same view, in place: the id Slack gave it never changes.
+    expect(afterFirst.id).toBe(opened.id)
+    // The hash moved on, as Slack's does after every interaction.
+    expect(afterFirst.hash).not.toBe(opened.hash)
+    const body = REAL_PREVIEW.replace(/^```[^\n]*\n/, "").replace(/```$/, "").trim()
+    expect(blockText(afterFirst, "q_2_preview")).toContain(body)
+    expect(afterFirst.blocks.find((b) => b.block_id === "q_2_choice")!.element!.initial_option?.value).toBe("0")
+
+    // The other option has no preview, so the section says where it is instead.
+    await h.selectOption(2, 1)
+    expect(h.slack.modalUpdates).toHaveLength(2)
+    expect(blockText(currentView(), "q_2_preview")).toContain("preview available in the terminal")
+    expect(currentView().blocks.find((b) => b.block_id === "q_2_choice")!.element!.initial_option?.value).toBe("1")
+
+    // Back again: the preview is rebuilt from the record each time, not diffed.
+    await h.selectOption(2, 0)
+    expect(h.slack.modalUpdates).toHaveLength(3)
+    expect(blockText(currentView(), "q_2_preview")).toContain(body)
+  })
+
+  test("a change on a multi-select question updates nothing", async () => {
+    const h = await openFour("call-preview-multi-1")
+    await h.clickAnswer(0)
+
+    await h.selectOption(1, 0)
+    await h.selectOption(3, 1)
+    expect(h.slack.modalUpdates).toHaveLength(0)
+    expect(h.logLines.filter((line) => line.event === "ask.preview")).toHaveLength(0)
+  })
+
+  test("an update built for an earlier selection is refused and the view keeps the newer one", async () => {
+    const h = await openFour("call-preview-race-1")
+    await h.clickAnswer(0)
+    const staleHash = currentView().hash
+
+    await h.selectOption(2, 1)
+    expect(blockText(currentView(), "q_2_preview")).toContain("preview available in the terminal")
+
+    // The user switched to option 0 and then quickly back to 1; the update for
+    // that first click is handled last, carrying the hash from before both.
+    const late = await h.selectOption(2, 0, { hash: staleHash })
+    expect(late.acked).toBe(true)
+    expect(h.logLines.some((line) => line.event === "slack.failed" && line.action === "updateModal")).toBe(true)
+    expect(blockText(currentView(), "q_2_preview")).toContain("preview available in the terminal")
+  })
+
+  test("a preview is cut at the measured budget with a visible marker and no section past the cap", async () => {
     harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" } })
     harness.startSession("tui")
     await harness.waitForConnect()
@@ -272,17 +345,21 @@ describe("previews", () => {
       ],
     })
     await harness.waitForPosts(1)
+    await harness.clickAnswer(0)
+    await harness.selectOption(0, 0)
 
-    const text = allText(harness.slack.posts[0]!.blocks)
-    expect(text).toContain("const row = table[0]")
-    expect(text).toContain("preview truncated")
-    expect(text).not.toContain(giant)
-    for (const section of sectionTexts(harness.slack.posts[0]!.blocks)) {
-      expect(section.length).toBeLessThanOrEqual(SLACK_SECTION_LIMIT)
+    const preview = blockText(currentView(), "q_0_preview")!
+    expect(preview).toContain("const row = table[0]")
+    expect(preview).toContain("preview truncated")
+    expect(preview).not.toContain(giant)
+    expect(preview.length).toBeLessThanOrEqual(SLACK_SECTION_LIMIT)
+    // A fence never straddles two sections, so it renders as code.
+    for (const b of currentView().blocks.filter((b) => b.type === "section")) {
+      expect((b.text!.text!.match(/```/g) ?? []).length % 2).toBe(0)
     }
   })
 
-  test("a four-question, sixteen-preview questionnaire still produces one valid message", async () => {
+  test("a four-question, sixteen-preview questionnaire posts a short message and previews any option on demand", async () => {
     harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" } })
     harness.startSession("tui")
     await harness.waitForConnect()
@@ -290,21 +367,21 @@ describe("previews", () => {
     harness.openQuestion({ toolCallId: "call-max-1", questions: maximalQuestionnaire() })
     await harness.waitForPosts(1)
 
+    // Every question arrived, and the message is short enough that nothing was cut.
     const blocks = harness.slack.posts[0]!.blocks
-    expect(blocks.length).toBeLessThanOrEqual(50)
-    const texts = sectionTexts(blocks)
-    for (const text of texts) expect(text.length).toBeLessThanOrEqual(SLACK_SECTION_LIMIT)
-    const total = texts.reduce((sum, text) => sum + text.length, 0)
-    expect(total).toBeLessThanOrEqual(40_000)
-
-    // Every question arrived, every preview arrived, and no question was cut in
-    // half by a fence that opened in one block and closed in another.
     for (const q of maximalQuestionnaire()) expect(allText(blocks)).toContain(q.question)
-    expect(allText(blocks)).toContain("// preview 3.3")
-    for (const text of texts) expect((text.match(/```/g) ?? []).length % 2).toBe(0)
+    expect(sectionTexts(blocks).some((text) => text.includes("message truncated"))).toBe(false)
+
+    await harness.clickAnswer(0)
+    // Only the even questions are single-select, so only they have a preview.
+    expect(currentView().blocks.filter((b) => b.type === "section").map((b) => b.block_id)).toEqual([
+      "q_0_preview",
+      "q_2_preview",
+    ])
+    await harness.selectOption(2, 3)
+    expect(blockText(currentView(), "q_2_preview")).toContain("// preview 2.3")
 
     // Answerable, all sixteen options at once.
-    await harness.clickAnswer(0)
     const ack = await harness.submitModal({
       answers: [{ optionIndexes: [0] }, { optionIndexes: [1, 3] }, { optionIndexes: [2] }, { optionIndexes: [0, 1] }],
     })
@@ -317,9 +394,10 @@ describe("previews", () => {
     harness.startSession("tui")
     await harness.waitForConnect()
 
-    // Descriptions have no schema cap, so sixteen of them plus sixteen previews
-    // can overrun Slack's per-message character budget.
-    harness.openQuestion({ toolCallId: "call-overbudget-1", questions: maximalQuestionnaire(2000) })
+    // Descriptions have no schema cap, so sixteen of them can overrun Slack's
+    // per-message character budget on their own: 16 × 3,000 is past the budget
+    // the questions are allowed, where 16 × 2,000 is not.
+    harness.openQuestion({ toolCallId: "call-overbudget-1", questions: maximalQuestionnaire(3000) })
     await harness.waitForPosts(1)
 
     const blocks = harness.slack.posts[0]!.blocks
@@ -337,6 +415,7 @@ describe("previews", () => {
   })
 })
 
+
 describe("the questionnaire modal", () => {
   test("uses radios for single-select and checkboxes for multi-select, each with its description and value", async () => {
     harness = await startHarness({ env: { PISIG_DELAY_SECONDS: "0.02" } })
@@ -350,6 +429,7 @@ describe("the questionnaire modal", () => {
     const view = harness.slack.modals[0]!.view as {
       blocks: Array<{
         block_id?: string
+        dispatch_action?: boolean
         element?: { type?: string; options?: Array<{ value: string; text: { text: string }; description?: { text: string } }> }
       }>
     }
@@ -362,6 +442,12 @@ describe("the questionnaire modal", () => {
       "radio_buttons",
       "checkboxes",
     ])
+
+    // A single-select question's control must ask for its changes to be
+    // dispatched: inside an `input` block that is opt-in, and without it the
+    // radio reports nothing until Submit, so the preview could never follow it.
+    // A multi-select question has no preview, so it stays quiet on purpose.
+    expect(controls.map((b) => b.dispatch_action)).toEqual([true, undefined, true, undefined])
 
     // Each option carries its short description and its own index as its value.
     for (const [index, block] of controls.entries()) {

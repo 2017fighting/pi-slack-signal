@@ -111,6 +111,8 @@ The app is correct when a configured pi session's `/signal:status` says `connect
 
 - a settled run posts one DM;
 - a question left unanswered past the delay posts one message with an **Answer** button;
+- in the modal, selecting an option on a single-select question shows that option's preview
+  under the question, and selecting another replaces it;
 - the modal opens, submits, and the terminal dialog closes with the same answer;
 - a reply in a notice's thread injects one user message and edits the notice to `Continued`.
 

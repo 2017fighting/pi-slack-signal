@@ -18,6 +18,13 @@ export interface SlackUpdate {
   blocks: unknown[]
 }
 
+/**
+ * The element types of an `input` block that this relay puts in a modal. Slack
+ * rejects a view carrying any other type with `invalid_arguments`, and its name
+ * for the checkbox group is `checkboxes` — no underscore.
+ */
+export type SlackInputElementType = "radio_buttons" | "checkboxes" | "plain_text_input"
+
 export interface SlackModalView {
   type: "modal"
   callback_id: string
@@ -26,10 +33,30 @@ export interface SlackModalView {
   submit: { type: "plain_text"; text: string }
   close: { type: "plain_text"; text: string }
   blocks: unknown[]
+  /** Slack's id and hash for the opened view. Only a view Slack answered with carries them. */
+  id?: string
+  hash?: string
 }
 
 export interface SlackOpenModal {
   triggerId: string
+  view: SlackModalView
+}
+
+/** An opened view as Slack answered with it: its id is what `views.update` names. */
+export interface SlackOpenedModal {
+  triggerId: string
+  view: SlackModalView & { id: string; hash: string }
+}
+
+/**
+ * One modal replaced in place, for a preview that follows the selected option.
+ * `hash` is the value Slack put on the interaction that caused the update: an
+ * out-of-date one is refused, so a slow update can never overwrite a newer one.
+ */
+export interface SlackUpdateModal {
+  viewId: string
+  hash: string
   view: SlackModalView
 }
 
@@ -61,6 +88,19 @@ export interface SlackBlockActionEvent {
   value: string
   channelId?: string
   messageTs?: string
+  /** Set when the action was a choice control inside the answer modal. */
+  modal?: {
+    /** The `block_id` of the control's block, which names the question. */
+    blockId: string
+    /** The chosen option's value, which is the option's index. */
+    selectedValue: string
+    viewId: string
+    hash: string
+    /** The modal's own `private_metadata`: the tool call id of the question. */
+    toolCallId: string
+    /** The view's `state.values` as Slack holds it, so every control's current value is readable. */
+    state: Record<string, Record<string, SlackInputValue>>
+  }
 }
 
 export interface SlackViewSubmissionEvent {
@@ -104,6 +144,8 @@ export interface SlackSurface {
   postMessage(input: SlackPost): Promise<{ channel: string; ts: string }>
   updateMessage(input: SlackUpdate): Promise<{ channel: string; ts: string }>
   openModal(input: SlackOpenModal): Promise<void>
+  /** Replace an open modal's contents, keeping what the user already entered. */
+  updateModal(input: SlackUpdateModal): Promise<void>
   postEphemeral(input: SlackEphemeral): Promise<void>
 }
 
@@ -125,19 +167,22 @@ export const TEXT_ACTION_ID = "text"
 
 /** Marker on an option whose preview could not be joined from the tool call. */
 export const PREVIEW_UNAVAILABLE = "preview available in the terminal"
+/** Shown in the modal where a single-select question's preview will appear. */
+export const PREVIEW_HINT = "_Select an option to see its preview._"
 /** Marker on a preview the budget cut, and on a message the budget cut. */
 export const PREVIEW_TRUNCATED = "_… preview truncated_"
 export const MESSAGE_TRUNCATED = "_… message truncated_"
 
 /**
- * How many characters one option's preview may occupy in the message, measured
- * from this repository rather than guessed; `bun run scripts/measure-preview-budget.ts`
- * re-derives it. Preview-shaped content here (fences, paragraphs of 200+ characters
- * and contiguous code regions across every `.md` and `.ts` file) has a median of
- * 312 characters, a 90th percentile of 768, a 99th percentile of 2,256 and a
- * maximum of 7,473. At 1,600 about 1.6% of previews are cut, and the largest
- * questionnaire the tool allows — sixteen previews — still fits under Slack's
- * per-message budget with room for every question and option.
+ * How many characters one option's preview may occupy, measured from this
+ * repository rather than guessed; `bun run scripts/measure-preview-budget.ts`
+ * re-derives it. Preview-shaped content here (fences, paragraphs of 200+
+ * characters and contiguous code regions across every `.md` and `.ts` file)
+ * has a median of 312 characters, a 90th percentile of 768, a 99th percentile
+ * of 2,256 and a maximum of 7,473. At 1,600 about 1.6% of previews are cut.
+ * One preview shows at a time, under its question in the modal, so the room
+ * it has is one section's: this leaves most of `SLACK_SECTION_LIMIT` for the
+ * question's own label and the cut marker.
  */
 export const PREVIEW_CHARS = 1600
 
@@ -146,7 +191,7 @@ export const PREVIEW_CHARS = 1600
  * order: one from a radio group, many from a checkbox group. Anything that is
  * not one of this question's options is dropped rather than trusted.
  */
-function chosenIndexes(state: SlackInputValue | undefined, optionCount: number): number[] {
+export function chosenIndexes(state: SlackInputValue | undefined, optionCount: number): number[] {
   const raw =
     state?.type === "checkboxes"
       ? (state.selected_options ?? []).map((option) => option.value)
@@ -168,8 +213,34 @@ export function questionChoiceBlockId(questionIndex: number): string {
   return `q_${questionIndex}_choice`
 }
 
+/**
+ * The question a choice block names, or `undefined` for any other block. Only
+ * a block this module shaped is recognised, never a parsed number on its own.
+ */
+export function questionIndexOfChoiceBlock(blockId: string): number | undefined {
+  const match = /^q_(\d+)_choice$/.exec(blockId)
+  if (!match) return undefined
+  const index = Number.parseInt(match[1]!, 10)
+  return Number.isSafeInteger(index) ? index : undefined
+}
+
 export function questionTextBlockId(questionIndex: number): string {
   return `q_${questionIndex}_text`
+}
+
+/** One option of a question's choice control, carrying its index as its value. */
+function optionOf(opt: AskQuestion["options"][number]): {
+  value: string
+  text: { type: "plain_text"; text: string }
+  description?: { type: "plain_text"; text: string }
+} {
+  return {
+    value: truncatePlain(String(opt.index), SLACK_OPTION_VALUE_LIMIT),
+    text: { type: "plain_text", text: truncatePlain(opt.label, SLACK_OPTION_TEXT_LIMIT) },
+    ...(opt.description
+      ? { description: { type: "plain_text", text: truncatePlain(opt.description, SLACK_OPTION_TEXT_LIMIT) } }
+      : {}),
+  }
 }
 
 /** Where the plugin cut the assistant text, so the reader knows nothing was lost silently. */
@@ -299,25 +370,18 @@ export function noticeText(input: {
 }
 
 /**
- * One question rendered as markdown lines: the question, every option's label
- * and full description, then each preview as a fenced block under the option
- * that carries it. Returned as lines rather than a block so the caller can pack
- * them into Slack's section cap without cutting a question in half.
+ * One question rendered as markdown lines: the question and every option's
+ * label with its full description. Previews are deliberately not here: they
+ * follow the selection inside the answer modal, the way the terminal shows
+ * one beside the highlighted option, instead of stacking every one of them
+ * under the question. Returned as lines rather than a block so the caller can
+ * pack them into Slack's section cap without cutting a question in half.
  */
 function questionLines(q: AskQuestion): string[] {
-  const head = [
+  return [
     `*${q.question}*`,
     ...q.options.map((opt) => `• *${opt.label}*${opt.description ? `: ${opt.description}` : ""}`),
   ]
-
-  for (const opt of q.options) {
-    if (opt.preview !== undefined && opt.preview.length > 0) {
-      head.push(...fence(opt.preview), "")
-    } else if (opt.hasPreview) {
-      head.push(`_${PREVIEW_UNAVAILABLE} · ${opt.label}_`, "")
-    }
-  }
-  return head
 }
 
 /**
@@ -492,33 +556,81 @@ export function questionText(input: {
   return `pi needs an answer · ${input.machine} · ${input.shortSessionId}: ${summary}`
 }
 
+/** The block id of a single-select question's preview section in the answer modal. */
+export function questionPreviewBlockId(questionIndex: number): string {
+  return `q_${questionIndex}_preview`
+}
+
 /**
- * The answer modal opened by `Answer`. Every question gets a choice control and
- * an optional free-text field; there is intentionally no decline control.
+ * The preview section under a single-select question's control: the selected
+ * option's preview as a fenced block, a hint while nothing is selected, or the
+ * notice that this option's preview never left the terminal. `undefined` for
+ * a question that shows no preview at all.
  */
-export function questionModal(input: { toolCallId: string; questions: AskQuestion[] }): SlackModalView {
+function previewSection(
+  q: AskQuestion,
+  selected: number | undefined,
+): { type: "section"; block_id: string; text: { type: "mrkdwn"; text: string } } | undefined {
+  // Multi-select shows none, matching the tool: it carries no preview there.
+  if (q.multiSelect) return undefined
+  // A question with nothing to preview anywhere would only gain a dead hint.
+  if (!q.options.some((opt) => opt.hasPreview || (opt.preview !== undefined && opt.preview.length > 0))) {
+    return undefined
+  }
+
+  const opt = selected === undefined ? undefined : q.options[selected]
+  const lines =
+    opt === undefined
+      ? [PREVIEW_HINT]
+      : opt.preview !== undefined && opt.preview.length > 0
+        ? [`_${opt.label}_`, ...fence(opt.preview)]
+        : [`_${PREVIEW_UNAVAILABLE} · ${opt.label}_`]
+  const text = packQuestion(lines, SLACK_SECTION_LIMIT)
+    .map((group) => group.join("\n"))
+    .join("\n")
+  return { type: "section", block_id: questionPreviewBlockId(q.index), text: { type: "mrkdwn", text } }
+}
+
+/**
+ * The answer modal opened by `Answer`. Every question gets a choice control, a
+ * single-select question a preview section under it, and an optional free-text
+ * field; there is intentionally no decline control. `previews` names, per
+ * question index, the option the preview section should show; a question left
+ * out shows the hint.
+ */
+export function questionModal(input: {
+  toolCallId: string
+  questions: AskQuestion[]
+  previews?: Record<number, number>
+}): SlackModalView {
   const blocks: unknown[] = []
   for (const q of input.questions) {
+    const selected = input.previews?.[q.index]
     blocks.push({
       type: "input",
       block_id: questionChoiceBlockId(q.index),
       optional: true,
+      // A control inside an `input` block reports a change only when the block
+      // says so: without this the radio's value travels at submission and
+      // never as a `block_actions`, so the preview could not follow it. A
+      // multi-select question has no preview and so asks for no dispatch.
+      ...(q.multiSelect ? {} : { dispatch_action: true }),
       label: { type: "plain_text", text: truncatePlain(q.question, 2000) },
       element: {
         // The control matches the question: one choice for single-select, many
         // for multi-select. Each option carries its own index as its value, so
-        // nothing downstream has to match on a label.
-        type: q.multiSelect ? "checkboxes" : "radio_buttons",
+        // nothing downstream has to match on a label. The cast is what makes a
+        // misspelled type a compile error rather than a view Slack refuses.
+        type: (q.multiSelect ? "checkboxes" : "radio_buttons") satisfies SlackInputElementType,
         action_id: CHOICE_ACTION_ID,
-        options: q.options.map((opt) => ({
-          value: truncatePlain(String(opt.index), SLACK_OPTION_VALUE_LIMIT),
-          text: { type: "plain_text", text: truncatePlain(opt.label, SLACK_OPTION_TEXT_LIMIT) },
-          ...(opt.description
-            ? { description: { type: "plain_text", text: truncatePlain(opt.description, SLACK_OPTION_TEXT_LIMIT) } }
-            : {}),
-        })),
+        // The control opens on the option the preview shows, so the two agree
+        // after an update as they did on first open.
+        ...(selected !== undefined ? { initial_option: optionOf(q.options[selected]!) } : {}),
+        options: q.options.map(optionOf),
       },
     })
+    const preview = previewSection(q, selected)
+    if (preview) blocks.push(preview)
     blocks.push({
       type: "input",
       block_id: questionTextBlockId(q.index),
@@ -855,11 +967,65 @@ export function parseSlackInteraction(body: unknown): SlackInteraction | undefin
 
   if (payload.type === "block_actions") {
     const actions = Array.isArray(payload.actions) ? payload.actions : []
-    const first = actions[0] as { action_id?: unknown; value?: unknown } | undefined
+    const first = actions[0] as
+      | {
+          action_id?: unknown
+          value?: unknown
+          block_id?: unknown
+          selected_option?: { value?: unknown } | null
+        }
+      | undefined
     if (typeof payload.trigger_id !== "string") return undefined
-    if (typeof first?.action_id !== "string" || typeof first?.value !== "string") return undefined
+    if (typeof first?.action_id !== "string") return undefined
     const channel = payload.channel as { id?: unknown } | undefined
     const message = payload.message as { ts?: unknown } | undefined
+    // A choice control inside the modal reports its block and the option it
+    // now holds, not a `value` of its own. What says it is inside the modal is
+    // the view the payload carries: a button on a message has a `block_id`
+    // too and no view, so the `block_id` alone cannot be the test.
+    const view = payload.view as
+      | {
+          id?: unknown
+          hash?: unknown
+          private_metadata?: unknown
+          state?: { values?: unknown }
+        }
+      | null
+      | undefined
+    // A payload from a message can carry `view: null` rather than no `view`
+    // at all, which is the same thing: no modal.
+    if (view != null) {
+      if (
+        typeof first.block_id !== "string" ||
+        typeof view?.id !== "string" ||
+        typeof view.hash !== "string" ||
+        typeof view.private_metadata !== "string" ||
+        typeof first.selected_option?.value !== "string"
+      ) {
+        return undefined
+      }
+      return {
+        type: "block_actions",
+        userId: user.id,
+        triggerId: payload.trigger_id,
+        actionId: first.action_id,
+        value: first.selected_option.value,
+        modal: {
+          blockId: first.block_id,
+          selectedValue: first.selected_option.value,
+          viewId: view.id,
+          hash: view.hash,
+          toolCallId: view.private_metadata,
+          // Slack's own reading of every control in the view, keyed by block.
+          // `actions[0]` says what changed; this says what the whole form holds.
+          state:
+            view.state?.values && typeof view.state.values === "object"
+              ? (view.state.values as Record<string, Record<string, SlackInputValue>>)
+              : {},
+        },
+      }
+    }
+    if (typeof first.value !== "string") return undefined
     return {
       type: "block_actions",
       userId: user.id,

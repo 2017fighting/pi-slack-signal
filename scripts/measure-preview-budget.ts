@@ -10,8 +10,8 @@
  *
  * The budget in `packages/relay/src/slack.ts` is read off this distribution:
  * it sits above the 99th percentile of what this repository actually holds, so
- * a preview is cut only about once in a hundred, while sixteen of them still
- * fit in Slack's per-message budget.
+ * a preview is cut only about once in a hundred. One preview shows at a time,
+ * so the room it has is one modal section's rather than a whole message's.
  */
 import { readdirSync, readFileSync, statSync } from "node:fs"
 import { join } from "node:path"

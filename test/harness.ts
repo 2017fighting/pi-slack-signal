@@ -11,12 +11,15 @@ import type {
   SlackInputValue,
   SlackInteraction,
   SlackOpenModal,
+  SlackOpenedModal,
   SlackPost,
   SlackSurface,
   SlackUpdate,
+  SlackUpdateModal,
 } from "../packages/relay/src/slack.ts"
 import type { Store } from "../packages/relay/src/store.ts"
 import { memoryStore } from "../packages/relay/src/store.ts"
+import { CHOICE_ACTION_ID } from "../packages/relay/src/slack.ts"
 
 export const TEST_TOKEN = "tok_hunter2_secret"
 export const TEST_USER = "U0ALLOWLIST"
@@ -161,6 +164,12 @@ export interface Harness {
   openQuestion(input: { toolCallId: string; questions: AskPromptQuestion[]; withToolCall?: boolean }): OpenQuestionHandle
   /** Click the Answer button on a posted DM message (reads action_id/value from the rendered button). */
   clickAnswer(postIndex?: number, options?: { userId?: string; triggerId?: string }): Promise<AckResult>
+  /**
+   * Select an option in the open modal, as a radio click reaches the relay.
+   * `hash` and `viewId` default to what Slack would send now: an older `hash`
+   * simulates an update that lost a race to a later selection.
+   */
+  selectOption(questionIndex: number, optionIndex: number, options?: { userId?: string; viewId?: string; hash?: string }): Promise<AckResult>
   /** Close the most recently opened modal without submitting. */
   closeModal(options?: { userId?: string }): Promise<AckResult>
   /**
@@ -238,7 +247,9 @@ export interface Slack extends SlackSurface {
   posts: Array<SlackPost & { ts: string }>
   opens: string[]
   updates: SlackUpdate[]
-  modals: SlackOpenModal[]
+  modals: SlackOpenedModal[]
+  /** Every in-place modal replacement the relay made, in order. */
+  modalUpdates: SlackUpdateModal[]
   ephemerals: SlackEphemeral[]
   /** Hold the next `postMessage` in flight until `release()` is called, simulating Slack HTTP latency. */
   pauseNextPost(): PausedCall
@@ -388,6 +399,50 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
         value: button.value,
         channelId: post.channel,
         messageTs: post.ts,
+      })
+    },
+    selectOption: async (questionIndex, optionIndex, opts = {}) => {
+      const modal = slack.modals.at(-1)
+      if (!modal) throw new Error("no opened modal to select in")
+      const blocks = modal.view.blocks as Parameters<typeof modalValues>[0]
+      const blockId = `q_${questionIndex}_choice`
+      // The control's own option, whole, as Slack echoes it back: not a bare
+      // value but the option the app authored.
+      const control = blocks.find((b) => b.block_id === blockId) as
+        | { dispatch_action?: boolean; element?: { options?: Array<{ value: string }> } }
+        | undefined
+      const selectedOption = control?.element?.options?.[optionIndex]
+      if (!selectedOption) throw new Error(`no option ${optionIndex} on ${blockId}`)
+      // As at Slack: a control inside an `input` block dispatches nothing on a
+      // change unless the block says `dispatch_action`. Without that the value
+      // travels only at submission, so this click reaches no one and Slack's own
+      // client just shows the radio as set.
+      if (control?.dispatch_action !== true) {
+        return { acked: false, response: undefined, elapsedMs: 0 }
+      }
+      // Shaped as Slack's `block_actions` for a radio inside a view: the block
+      // and the option it now holds, plus the view itself with its state.
+      return dispatchInteraction({
+        type: "block_actions",
+        userId: opts.userId ?? TEST_USER,
+        triggerId: `trig-${Date.now()}`,
+        actionId: CHOICE_ACTION_ID,
+        value: String(optionIndex),
+        modal: {
+          blockId,
+          selectedValue: String(optionIndex),
+          viewId: opts.viewId ?? modal.view.id,
+          hash: opts.hash ?? modal.view.hash,
+          toolCallId: modal.view.private_metadata,
+          // Every control's current value: one entry per choice block in the
+          // view, the one that changed holding the option, the others empty.
+          state: modalValues(
+            blocks,
+            blocks
+              .filter((b) => b.element?.type === "radio_buttons" || b.element?.type === "checkboxes")
+              .map((b) => (b.block_id === blockId ? { optionIndexes: [optionIndex] } : {})),
+          ),
+        },
       })
     },
     closeModal: async (opts = {}) => {
@@ -572,6 +627,9 @@ function assertSlackAcceptsBlocks(action: string, blocks: unknown, modal = false
       )
     }
     if (!modal) continue
+    // Only an `input` block holds a form element; a `section` beside it, such
+    // as a preview, carries text and nothing Slack validates by type.
+    if (block?.type !== "input") continue
     const supported: readonly string[] = ["radio_buttons", "checkboxes", "plain_text_input"]
     const elementType = (block?.element as { type?: unknown } | undefined)?.type
     if (typeof elementType !== "string" || !supported.includes(elementType)) {
@@ -589,11 +647,13 @@ export function fakeSlack(): Slack {
   let failRetryAfterMs: number | undefined
   let failError: unknown
   let postAttempts = 0
+  let modalHash = 1
   const slack: Slack = {
     posts: [],
     opens: [],
     updates: [],
     modals: [],
+    modalUpdates: [],
     ephemerals: [],
     failNextPost({ times = 1, retryAfterMs, error } = {}) {
       failPosts = times
@@ -652,7 +712,22 @@ export function fakeSlack(): Slack {
     },
     async openModal(input) {
       assertSlackAcceptsBlocks("openModal", input.view.blocks, true)
-      slack.modals.push(input)
+      // Slack answers `views.open` with the view's id, and stamps every
+      // interaction on it with a hash. Both live on the stored view here.
+      slack.modals.push({ ...input, view: { ...input.view, id: `V${slack.modals.length + 1}`, hash: `h${modalHash++}` } })
+    },
+    async updateModal(input) {
+      assertSlackAcceptsBlocks("updateModal", input.view.blocks, true)
+      const open = slack.modals.find((modal) => modal.view.id === input.viewId)
+      // As at Slack: an out-of-date hash is refused and changes nothing.
+      if (!open || open.view.hash !== input.hash) {
+        throw Object.assign(new Error("An API error occurred: invalid_arguments (hash is stale)"), {
+          code: "invalid_arguments",
+          status: 400,
+        })
+      }
+      slack.modalUpdates.push(input)
+      open.view = { ...input.view, id: input.viewId, hash: `h${modalHash++}` }
     },
     async postEphemeral(input) {
       slack.ephemerals.push(input)

@@ -24,6 +24,7 @@ import {
 } from "@pi-slack-signal/protocol"
 import type {
   SlackAck,
+  SlackBlockActionEvent,
   SlackEphemeral,
   SlackInteraction,
   SlackMessageEvent,
@@ -33,6 +34,8 @@ import type {
 import {
   ANSWER_ACTION_ID,
   ANSWER_MODAL_CALLBACK_ID,
+  CHOICE_ACTION_ID,
+  chosenIndexes,
   REPLY_ALREADY_CONTINUED_TEXT,
   REPLY_EXPIRED_TEXT,
   REPLY_GONE_TEXT,
@@ -54,6 +57,7 @@ import {
   noticeBlocks,
   noticeText,
   questionBlocks,
+  questionIndexOfChoiceBlock,
   questionModal,
   questionText,
   terminalAnsweredBlocks,
@@ -167,8 +171,7 @@ export function createRelay(options: RelayOptions): Relay {
    * costs the message, never the plugin or the terminal. `undefined` means Slack
    * did not answer — never that the operation was refused.
    */
-  const callSlack = <T>(action: string, call: () => Promise<T>): Promise<T | undefined> =>
-    withSlackRetry(action, call, { logger: options.logger ?? silentLogger, policy: options.retry })
+  const callSlack = <T>(action: string, call: () => Promise<T>): Promise<T | undefined> =>    withSlackRetry(action, call, { logger: options.logger ?? silentLogger, policy: options.retry })
 
   /** The one Slack call whose failure is always acceptable: a note nobody sees. */
   const postEphemeral = (input: SlackEphemeral): Promise<unknown> =>
@@ -291,6 +294,63 @@ export function createRelay(options: RelayOptions): Relay {
       log("dm.opened", { channel: channelId })
     }
     return channelId
+  }
+
+  /**
+   * The answer modal rebuilt around the option the user just selected, so its
+   * preview replaces the one under the question. Nothing is kept between
+   * updates: the tool call id travels in the view's own `private_metadata`, and
+   * what the user typed elsewhere survives because every `block_id` and
+   * `action_id` is the same in the rebuilt view. The update carries Slack's own
+   * `hash`: a change that arrived later but was handled first wins, and this
+   * one is refused instead of overwriting it.
+   */
+  async function handleChoicePreview(interaction: SlackBlockActionEvent): Promise<void> {
+    const choice = interaction.modal
+    if (!choice) return
+    const { blockId, viewId, hash, toolCallId } = choice
+    const questionIndex = questionIndexOfChoiceBlock(blockId)
+    if (questionIndex === undefined) return
+
+    const record = await store.getQuestion(toolCallId)
+    const question = record?.questions.find((q) => q.index === questionIndex)
+    if (!record || !question) {
+      log("ask.preview.missing", { toolCallId, questionIndex }, "warn")
+      return
+    }
+    // A multi-select question has no preview, as in the tool itself, so a
+    // change there settles nothing and replaces nothing.
+    if (question.multiSelect) {
+      log("ask.preview.skipped", { toolCallId, questionIndex, reason: "multi_select" })
+      return
+    }
+    // What the control now holds, read where Slack keeps it: the view's own
+    // state for this block, which is the same reading a submission carries.
+    // The action itself says what changed and is only the fallback, because
+    // its shape is the one part of the payload Slack has varied.
+    const stateValues = choice.state[blockId]?.[CHOICE_ACTION_ID]
+    const held = chosenIndexes(stateValues, question.options.length)
+    const selected = held.length > 0 ? held[0]! : Number.parseInt(choice.selectedValue, 10)
+    const valid = Number.isInteger(selected) && selected >= 0 && selected < question.options.length
+    await callSlack("updateModal", () =>
+      slackSurface.updateModal({
+        viewId,
+        hash,
+        view: questionModal({
+          toolCallId,
+          questions: record.questions,
+          previews: valid ? { [questionIndex]: selected } : {},
+        }),
+      }),
+    )
+    log("ask.preview", {
+      toolCallId,
+      questionIndex,
+      optionIndex: valid ? selected : null,
+      // The two readings, so a disagreement is one line and not a theory.
+      actionValue: choice.selectedValue,
+      stateType: stateValues?.type ?? null,
+    })
   }
 
   async function handleAskOpen(frame: AskOpenFrame): Promise<void> {
@@ -626,6 +686,12 @@ export function createRelay(options: RelayOptions): Relay {
 
     if (interaction.type === "block_actions") {
       await ack()
+      // A choice control inside the answer modal changed: the preview follows
+      // the selection, and nothing about the answer is settled yet.
+      if (interaction.actionId === CHOICE_ACTION_ID) {
+        await handleChoicePreview(interaction)
+        return
+      }
       if (interaction.actionId !== ANSWER_ACTION_ID) return
       await withQuestionLock(interaction.value, async () => {
         const record = await store.getQuestion(interaction.value)
@@ -680,6 +746,7 @@ export function createRelay(options: RelayOptions): Relay {
     }
 
     if (interaction.type === "view_submission" && interaction.callbackId === ANSWER_MODAL_CALLBACK_ID) {
+      const submittedAt = now()
       const toolCallId = interaction.privateMetadata
       const record = await store.getQuestion(toolCallId)
       if (!record) {
@@ -741,7 +808,15 @@ export function createRelay(options: RelayOptions): Relay {
         answers: extracted.answers,
       }
       send(socket, frame)
-      log("ask.answer", { instanceId: record.instanceId, toolCallId, requestId })
+      // How long the relay itself held the submission, so a slow answer can be
+      // attributed: anything the user waited beyond this was Slack delivering
+      // the event or pi consuming it, neither of which is visible here.
+      log("ask.answer", {
+        instanceId: record.instanceId,
+        toolCallId,
+        requestId,
+        relayMs: now() - submittedAt,
+      })
       return
     }
 

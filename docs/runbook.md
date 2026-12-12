@@ -97,7 +97,7 @@ Did the plugin send a frame, and did the relay try to post it?
 | `ask.cancelled` | plugin | it closed in the terminal before the delay, so nothing was sent |
 | `post` | relay | the notice reached Slack; `messageTs` is the message |
 | `ask.post` | relay | the question reached Slack; `messageTs` is the message |
-| `post.skipped` / `ask.post.skipped` | relay | Slack was unreachable (`slack_unavailable`), or the message already exists (`state`) |
+| `post.skipped` / `ask.post.skipped` | relay | Slack was unreachable (`slack_unavailable`), or the message already exists (`state`); when the reason is `slack_unavailable` and a `slack.failed` line with `reason: permanent` precedes it, Slack refused the message itself (`invalid_blocks`), and the plugin log is the only place the question shows |
 | `ask.reopen` | relay | a reconnect restored an expired message on the same `messageTs` |
 | `slack.retry` | relay | rate-limited or transient; `waitMs` is the wait |
 | `slack.failed` | relay | the call gave up; `reason` says `rate_limited`, `transient` or `permanent` |
@@ -133,9 +133,13 @@ unknown thread), `reply.refused` with `reason` (`question_message`, `already_con
 | Symptom | Line to look at | Meaning |
 | --- | --- | --- |
 | message still looks pending after you answered in the terminal | `ask.closed` (plugin) then `ask.edit` (relay) | the plugin waits for `tool_result`; if it never arrives, `ask.closed` with `outcome: "unknown"` degrades the edit to a status-only one and moves the record to `expired`, because `answered-terminal` promises answers the relay never got |
+| an option's preview never shows anywhere | `ask.open` (plugin): `previews` | how many preview bodies left the plugin. It is counted on what was sent, so `0` on a questionnaire that shows previews in the terminal means the join from `tool_call` missed, which is a plugin fault; a number above `0` means the preview reached the relay and the fault is after it. To see what the relay holds, read the record: `VALKEY_URL` and the db from `VALKEY_DB` (default `4`), key `pisig:question:<toolCallId>`; a `preview` on an option there has arrived intact |
 | click does nothing | `ask.click.stale` / `ask.click.offline` | the state is no longer `pending`, or the instance is not live; the click gets an ephemeral note |
 | "already answered" after you answered in Slack | `ask.verdict` with `ok: false`, `code: "not_found"` | the terminal won the race; the message is edited to say so |
 | modal submit refused with a per-question error | no relay line at all | a question is unanswered; Slack re-opens the modal on the same view |
+| the preview under a question does not change on select | `ask.preview` (relay) | one line per change the relay acted on, naming the `questionIndex` and `optionIndex`; `ask.preview.skipped` with `reason: "multi_select"` is by design, since a multi-select question has no preview. No line at all means the `block_actions` never arrived, so check `slack.failed` for `openModal` first |
+| the modal opens on a selected radio but the preview stays on its hint | `slack.interaction` (debug), or its absence | in order of likelihood. **No `slack.interaction` line at all when an option is selected** means Slack sent nothing: a control inside an `input` block dispatches a change only when that block says `dispatch_action: true`, which the modal sets on every single-select question; if it is missing there, that is the fault. `ask.preview` with `optionIndex: null` means the payload arrived and the relay could not read the selection; `actionValue` is what the action said and `stateType` what the view's state held. `slack.interaction` just above either has the action's keys and selected option as Slack sent them, which is the evidence for any fix |
+| `slack.failed` for `updateModal` right after a quick double switch | `ask.preview` twice, then the failure | the update for the earlier selection lost the race and Slack refused its stale `hash`; the later selection is what the modal shows, which is the correct one |
 | two answers to one question | impossible by design | the plugin is the gate for questions, the store's compare-and-swap for notices |
 
 ## Logs

@@ -25,11 +25,12 @@ bot that drives the agent.
 ## What it does
 
 - **A decision.** An `ask_user_question` left unanswered for a configurable delay becomes
-  one message carrying every question, every option, its description and its markdown
-  preview, with a single **Answer** button. The modal behind it collects the choices and a
-  free-text answer for any question whose options do not fit, and returns them as the same
-  structured answer the terminal dialog produces. Whichever window answers first wins, and
-  the message is edited to say which one it was.
+  one message carrying every question, every option and its description, with a single
+  **Answer** button. The modal behind it collects the choices and a free-text answer for
+  any question whose options do not fit, and returns them as the same structured answer
+  the terminal dialog produces. An option's markdown preview follows the selection inside
+  the modal, as it follows the highlighted option in the terminal. Whichever window
+  answers first wins, and the message is edited to say which one it was.
 - **A notice.** `agent_settled` becomes one message with the status and the final assistant
   text. A reply in its thread becomes a user message for the same session, exactly once: the
   message is edited to `Continued` with the reply's first line, and any later reply — or one

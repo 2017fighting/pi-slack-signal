@@ -11,6 +11,7 @@ import {
   type SlackPost,
   type SlackSurface,
   type SlackUpdate,
+  type SlackUpdateModal,
 } from "./slack.ts"
 
 /**
@@ -30,6 +31,31 @@ function readMessageEvent(event: Record<string, unknown>, eventId: string | unde
     text: event.text,
     ...(eventId ? { eventId } : {}),
   }
+}
+
+/** The shape of a `block_actions` payload's first action, for a log line: which keys it has and what it holds. */
+function describeFirstAction(body: unknown): Record<string, unknown> {
+  const actions = (body as { actions?: unknown } | null)?.actions
+  if (!Array.isArray(actions)) return {}
+  const first = actions[0]
+  if (!first || typeof first !== "object") return {}
+  const record = first as Record<string, unknown>
+  const selected = record.selected_option ?? record.selected_options
+  return {
+    actionKeys: Object.keys(record),
+    selected:
+      selected === undefined
+        ? null
+        : JSON.stringify(selected).slice(0, 160),
+  }
+}
+
+/** The `action_id` of a `block_actions` payload's first action, when it has one, for a log line. */
+function readFirstActionId(body: unknown): string | null {
+  const actions = (body as { actions?: unknown } | null)?.actions
+  if (!Array.isArray(actions)) return null
+  const id = (actions[0] as { action_id?: unknown } | undefined)?.action_id
+  return typeof id === "string" ? id : null
 }
 
 /**
@@ -90,6 +116,13 @@ export async function handleSocketModeEvent(
     const interaction = parseSlackInteraction(body)
     if (!interaction) {
       await ack()
+      // Acknowledged and dropped, which Slack shows the user as nothing
+      // happening: say what arrived, so a shape this parser does not know is
+      // a log line and not an hour of guessing.
+      options.logger.warn("slack.interaction.unparsed", {
+        type: typeof (body as { type?: unknown })?.type === "string" ? (body as { type: string }).type : null,
+        actionId: readFirstActionId(body),
+      })
       return
     }
     if (interaction.userId !== options.allowedUserId) {
@@ -101,6 +134,15 @@ export async function handleSocketModeEvent(
       await ack()
       return
     }
+    // What arrived, before the relay acts on it. The payload's own shape is
+    // the part Slack documents least and this parser depends on most, so the
+    // action's keys and its selected option are on the line: a preview that
+    // does not follow a selection is read off this and not guessed at.
+    options.logger.debug("slack.interaction", {
+      type: interaction.type,
+      actionId: (interaction as { actionId?: string }).actionId ?? null,
+      ...describeFirstAction(body),
+    })
     await options.onInteraction(interaction, ack as SlackAck)
     return
   }
@@ -156,6 +198,14 @@ export function createLiveSlack(options: LiveSlackOptions): LiveSlack {
     async openModal(input: SlackOpenModal) {
       await web.views.open({
         trigger_id: input.triggerId,
+        view: input.view as never,
+      })
+    },
+
+    async updateModal(input: SlackUpdateModal) {
+      await web.views.update({
+        view_id: input.viewId,
+        hash: input.hash,
         view: input.view as never,
       })
     },
