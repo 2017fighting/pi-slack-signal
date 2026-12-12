@@ -33,6 +33,16 @@ answers even while Slack is unreachable, then dials Socket Mode:
 | `relay.listening` | the probe answers from here on |
 | `slack.socket_mode` with `connected: true` | Slack acknowledged the app token |
 | `slack.socket_mode_failed` with `reason` | Slack refused the app token, or was not reachable; `reason` is Slack's own code (`invalid_auth`) or the transport error |
+| `slack.dm.ready` with `channel` | the DM to `SLACK_USER_ID` is open: the id names a human member of this workspace |
+| `slack.dm.refused` with `reason` | it does not — `cannot_dm_bot` (the id is the app's OWN bot user) or `user_not_found` (no such member here). **The process exits 1 on this line** |
+| `slack.dm_unavailable` with `reason` | Slack was throttled or unreachable; not fatal, the first message retries the open |
+
+The DM is opened once at startup for the same reason `<NAME> is required` exits before
+logging: `SLACK_USER_ID` is the one value Slack must VOUCH for, and nothing else in the relay
+would ask until the first message — by which point `/healthz` has been 200 for hours and
+every notice is `post.skipped` (2026-12-12, `cannot_dm_bot` behind a green pod). The two
+refusals that mean the id is not a human member are fatal and carry Slack's own code; a
+Slack outage is not, and keeps the answer the next paragraph gives.
 
 `slack.socket_mode_failed` never stops the process and never changes `/healthz`: the Slack
 and Valkey failures are reported by different lines, so a bad Slack token cannot be read as
