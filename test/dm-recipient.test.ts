@@ -105,8 +105,9 @@ describe("verifyDmRecipient", () => {
     expect(outcome).toBe("ready")
     expect(codes).toEqual([])
     expect(lines).toHaveLength(1)
-    expect(lines[0].event).toBe("slack.dm.ready")
-    expect((lines[0] as { channel?: string }).channel).toBe("D0CRF7B7B0D")
+    const [ready] = lines
+    expect(ready?.event).toBe("slack.dm.ready")
+    expect((ready as { channel?: string } | undefined)?.channel).toBe("D0CRF7B7B0D")
   })
 
   test("the user id it opens is the configured one — the whole point of the check", async () => {

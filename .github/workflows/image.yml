@@ -54,6 +54,11 @@ jobs:
           bun-version: ${{ steps.bun.outputs.version }}
 
       - run: bun install --frozen-lockfile
+      # The typecheck first: `bun test` transpiles without type-checking, so a TS error
+      # passes every test and reaches main (2026-12-12: one did, in a test file). It is
+      # seconds against the suite's half-minute, and a red suite under a type error says
+      # nothing worth waiting for.
+      - run: bun run build
       - run: bun test
 
   publish:

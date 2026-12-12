@@ -4,7 +4,7 @@ Start at `/signal:status` in the pi terminal that is not working. It answers wit
 socket, a relay or a Slack call, because it is what you have when none of those work:
 
 ```
-pi-slack-signal 0.1.0
+pi-slack-signal 0.1.1
 configured: yes (from environment, /home/me/.pi/agent/pi-slack-signal.json)
 relay: ws://relay.example:7777/ext (token [redacted])
 machine: dev-box

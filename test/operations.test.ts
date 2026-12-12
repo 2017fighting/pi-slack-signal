@@ -267,7 +267,7 @@ describe("/healthz", () => {
 
     const body = (await response.json()) as Record<string, unknown>
     expect(body.status).toBe("ok")
-    expect(body.version).toBe("0.1.0")
+    expect(body.version).toBe("0.1.1")
     expect(body.valkey).toBe("ok")
     expect(typeof body.uptimeSeconds).toBe("number")
   })
@@ -281,7 +281,7 @@ describe("/healthz", () => {
     expect(body.status).toBe("degraded")
     expect(body.valkey).toBe("down")
     // Liveness and version are still answered: the probe must say what is wrong.
-    expect(body.version).toBe("0.1.0")
+    expect(body.version).toBe("0.1.1")
   })
 })
 

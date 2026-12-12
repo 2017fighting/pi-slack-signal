@@ -76,7 +76,7 @@ import type {
   SubmissionRecord,
 } from "./store.ts"
 
-export const SERVER_VERSION = "0.1.0"
+export const SERVER_VERSION = "0.1.1"
 
 /** How often the relay pings an instance, until a caller asks for another period. */
 export const HEARTBEAT_MS = 15_000
