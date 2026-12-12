@@ -1,0 +1,16 @@
+{
+  "name": "@pi-slack-signal/relay",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@pi-slack-signal/core": "*",
+    "@pi-slack-signal/protocol": "*",
+    "@slack/socket-mode": "^3.2.0",
+    "@slack/web-api": "^8.8.0",
+    "ioredis": "^5.4.0"
+  }
+}

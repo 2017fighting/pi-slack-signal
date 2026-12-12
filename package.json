@@ -1,0 +1,31 @@
+{
+  "name": "pi-slack-signal",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "pi": {
+    "extensions": [
+      "./packages/extension/src/index.ts"
+    ]
+  },
+  "scripts": {
+    "build": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@pi-slack-signal/core": "*",
+    "@pi-slack-signal/protocol": "*"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "^1.8.0",
+    "@types/bun": "^1.2.0",
+    "@types/node": "^22.19.0",
+    "typescript": "^5.9.0"
+  }
+}
