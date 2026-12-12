@@ -65,7 +65,8 @@ environment wins over a JSON file for machines where you cannot set variables �
 
 The relay is the process the extension dials. It owns the Slack app, so it is the only
 thing that holds a Slack credential, and it needs a Valkey to keep its state across
-restarts. From a checkout:
+restarts. It needs Bun, at the version `mise.toml` pins — the one the image builds with —
+so `mise exec --` ahead of the commands below runs them on it. From a checkout:
 
 ```sh
 export SLACK_BOT_TOKEN=xoxb-…      # from the Slack app page

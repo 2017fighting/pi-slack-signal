@@ -1,0 +1,4 @@
+[tools]
+# The same Bun the image builds with (Dockerfile: oven/bun:1.4.4-debian), so a
+# machine that runs the tests here runs them on the Bun that ships.
+bun = "1.4.4"
